@@ -72,6 +72,10 @@
     const capSelector = ":first-child";
     const hitSelector = '[role="gridcell"] > [data-key][data-key-row]';
     const splitBoard = `${board}[${splitAttribute}]`;
+    const splitIconKeys = ["Shift", "Backspace"];
+    const splitIconTargets = splitIconKeys.map(key =>
+        `${splitBoard} ${hitSelector}[data-key="${key}"] > ${capSelector} > [${splitIcon}="${key}"]`
+    ).join(",\n        ");
     const glyphStroke = 2.35;
     const keyboardIcons = {
         shift: "M5 11.7l7-7 7 7h-4.1v7.1H9.1v-7.1z",
@@ -126,12 +130,12 @@
         ${splitBoard} [${paletteRow}="4"]:is([data-key="VKClose"], [data-key="VKDone"]) {
             --mk-spectrum-space-weight: 3.4;
         }
-        ${splitBoard} ${hitSelector}:is([data-key="Shift"], [data-key="Backspace"]) > ${capSelector}
+        ${splitBoard} ${hitSelector}:is([data-key="Shift"], [data-key="Backspace"]) > ${capSelector}:has(> [${splitIcon}])
             > :not([${splitIcon}]) {
             visibility: hidden !important;
         }
         [${splitIcon}] { display: none; }
-        ${splitBoard} ${hitSelector} > ${capSelector} > [${splitIcon}] {
+        ${splitIconTargets} {
             position: absolute;
             display: block;
             z-index: 3;
@@ -333,7 +337,11 @@
         }
         if (splitChanged) {
             splitMode = typingSettings.split_available && typingSettings.split_keyboard;
-            keyboardComponent?.forceUpdate();
+            if (keyboardComponent) {
+                const layer = state(keyboardComponent);
+                if (splitMode && layer.symbols && !layer.secondary) clearModifiers(keyboardComponent, layer);
+                keyboardComponent.forceUpdate();
+            }
             showControls();
         }
     }
@@ -949,11 +957,38 @@
 
     function addKeyIcon(hit, attribute, value = "") {
         const cap = hit?.firstElementChild;
-        if (!cap || cap.querySelector(`[${attribute}]`)) return;
+        if (!cap || cap.querySelector(`:scope > [${attribute}]`)) return;
         const icon = document.createElement("i");
         icon.setAttribute(attribute, value);
         icon.setAttribute("aria-hidden", "true");
         cap.appendChild(icon);
+    }
+
+    function syncKeyIcons(keyboard, split) {
+        // Steam can reuse the same cap element for a different key after a layer change.
+        for (const icon of keyboard.querySelectorAll(`[${splitIcon}], [${hideIcon}]`)) {
+            const key = icon.parentElement?.parentElement?.dataset.key;
+            const matches = icon.hasAttribute(hideIcon)
+                ? key === "VKClose"
+                : split && splitIconKeys.includes(key) && icon.getAttribute(splitIcon) === key;
+            if (!matches) icon.remove();
+        }
+        if (split) {
+            for (const key of splitIconKeys) {
+                for (const hit of keyboard.querySelectorAll(`${hitSelector}[data-key="${key}"]`))
+                    addKeyIcon(hit, splitIcon, key);
+            }
+        }
+        addKeyIcon(keyboard.querySelector(`${hitSelector}[data-key="VKClose"]`), hideIcon);
+    }
+
+    function clearModifiers(component, layer) {
+        if (!layer.ctrl && !layer.alt && !layer.marked) return;
+        for (const key of [ctrl, alt]) {
+            component.m_keyboardDiv?.querySelector(`[data-key="${key}"][data-key-row]`)
+                ?.removeAttribute(heldAttribute);
+        }
+        layer.ctrl = layer.alt = layer.marked = false;
     }
 
     function applySplitGeometry(keyboard, rows) {
@@ -968,15 +1003,10 @@
                     const gap = String(spec.leftCount + 1);
                     if (row.style.getPropertyValue("--mk-split-gap") !== gap)
                         row.style.setProperty("--mk-split-gap", gap);
-                    row.querySelectorAll(hitSelector).forEach((hit, col) => {
-                        setPaletteSource(hit, spec.palette?.[col]);
-                        if (hit.dataset.key === "Shift" || hit.dataset.key === "Backspace")
-                            addKeyIcon(hit, splitIcon, hit.dataset.key);
-                    });
+                    row.querySelectorAll(hitSelector).forEach((hit, col) => setPaletteSource(hit, spec.palette?.[col]));
                 } else if (row.style.getPropertyValue("--mk-split-columns")) {
                     row.style.removeProperty("--mk-split-columns");
                     row.style.removeProperty("--mk-split-gap");
-                    row.querySelectorAll(`[${splitIcon}]`).forEach(icon => icon.remove());
                     row.querySelectorAll(`[${paletteRow}]`).forEach(hit => setPaletteSource(hit, null));
                 }
             });
@@ -1031,10 +1061,11 @@
                 const symbols = !!layer.symbols;
                 const top = symbols ? [keys("12345"), keys("67890")] : [keys("qwert"), keys("yuiop")];
                 const middle = symbols ? [keys("!@#$%"), keys("^&*()")] : [keys("asdfg"), keys("ghjkl")];
-                const lower = symbols ? [keys("-=[]\\"), keys(";',./")]
+                const lower = symbols ? [keys("-=[]+"), [...keys(";',."), backspace]]
                     : [[existing(3, 0), ...keys("zxcv")], [...keys("vbnm"), backspace]];
+                const modifiers = symbols ? keys("/\\") : [control, alternate];
                 return splitLayout(layout, layer, [top, middle, lower, [
-                    [customKey(symbolToggle, symbols ? "ABC" : "123"), control, alternate, layerKey, space],
+                    [customKey(symbolToggle, symbols ? "ABC" : "123"), ...modifiers, layerKey, space],
                     [space, ...keys(symbols ? "?" : "."), enter, hide],
                 ]], paletteSources);
             }
@@ -1183,6 +1214,7 @@
                 layer.lastShiftTap = undefined;
                 if (key === symbolToggle && splitMode && typingSettings.split_available) {
                     resetTyping();
+                    clearModifiers(this, layer);
                     layer.symbols = !layer.symbols;
                     this.forceUpdate();
                     return;
@@ -1190,6 +1222,7 @@
                 if (key === layerToggle || key === layerReturn) {
                     resetTyping();
                     layer.secondary = key === layerToggle;
+                    if (!layer.secondary && splitMode && layer.symbols) clearModifiers(this, layer);
                     this.forceUpdate();
                     return;
                 }
@@ -1241,7 +1274,7 @@
                 if (keyboard?.matches(board)) {
                     keyboardComponent = this;
                     applySplitGeometry(keyboard, layer?.splitRows);
-                    addKeyIcon(keyboard.querySelector(`${hitSelector}[data-key="VKClose"]`), hideIcon);
+                    syncKeyIcons(keyboard, !!layer?.splitRows);
                     showControls(keyboard);
                 }
                 if (keyboard && layer?.rendered && keyboard.matches(board)) {
@@ -1316,7 +1349,7 @@
             removePreview();
             removeControls();
             splitStyle.remove();
-            document.querySelectorAll(`[${hideIcon}]`).forEach(icon => icon.remove());
+            document.querySelectorAll(`[${hideIcon}], [${splitIcon}]`).forEach(icon => icon.remove());
             applySplitGeometry(document.querySelector(board), null);
             document.removeEventListener("pointerdown", resetOnOutsidePointer, true);
             unwatchManager();

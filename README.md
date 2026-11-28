@@ -62,6 +62,8 @@ On **v1.2.0 or later**, open **Decky → Master Keyboard → Check for updates**
 
 For versions before v1.2.0, install the latest ZIP over your current copy. Your saved settings carry over.
 
+To add Master Browser, open the Master Keyboard panel and select **Install Master Browser**. Decky installs the companion from its verified release ZIP.
+
 If you use another Steam keyboard theme in CSS Loader, disable it before enabling Master Keyboard.
 
 ## Themes

@@ -1,6 +1,6 @@
 {
   "name": "masterkeyboard",
-  "version": "1.2.14",
+  "version": "1.2.15",
   "author": "Vincent",
   "description": "Customize the Steam Gaming Mode keyboard from Decky.",
   "type": "module",
@@ -18,7 +18,12 @@
     "@decky/ui": "4.11.0",
     "@types/react": "19.1.1",
     "@types/react-dom": "19.1.1",
-    "rollup": "4.53.3",
+    "rollup": "4.68.9",
     "typescript": "5.8.3"
+  },
+  "pnpm": {
+    "overrides": {
+      "@rollup/plugin-commonjs": "29.0.3"
+    }
   }
 }

@@ -19,6 +19,7 @@ import { version as installedVersion } from "../package.json";
 import plugin from "../plugin.json";
 import { checkoutQrData } from "./checkout-qr";
 import { installStagedUpdate } from "./install-update";
+import { requestCompanionInstall } from "./install-companion";
 
 type KeyShape = keyof typeof profiles;
 type ExtraShape = Exclude<KeyShape, "Sculpted" | "Square">;
@@ -1125,6 +1126,42 @@ const colorViewOrder = ["blocks", "focus", "background"] as const;
 type ColorView = (typeof colorViewOrder)[number];
 let lastColorView: ColorView | undefined;
 
+function MasterBrowserInstall() {
+  const [installing, setInstalling] = useState(false);
+  const [message, setMessage] = useState("");
+
+  async function install() {
+    if (installing) return;
+    setInstalling(true);
+    setMessage("");
+    try {
+      const result = await requestCompanionInstall({
+        name: "Master Browser",
+        version: "0.1.16",
+        artifact: "https://github.com/soullegacyvn-ux/Master-Browser/releases/download/v0.1.16/Master-Browser-Decky-0.1.16.zip",
+        checksum: "2fa820734b9f8686b94a12c383fbf74ddf0ea945445086878ea82ac3c7c700c3",
+      });
+      if (result === "already-installed") setMessage("Master Browser is already installed.");
+      if (result === "installed") setMessage("Master Browser installed.");
+    } catch (error) {
+      console.debug("[Master Keyboard] Companion install:", error);
+      setMessage("Could not install Master Browser in Decky.");
+    } finally {
+      setInstalling(false);
+    }
+  }
+  return (
+    <>
+      <SettingsButton
+        label={installing ? "Installing Master Browser…" : "Install Master Browser"}
+        disabled={installing}
+        onClick={() => void install()}
+      />
+      {message && <div className="mk-premium-hint" role="status">{message}</div>}
+    </>
+  );
+}
+
 function Content({ bundleVersion }: { bundleVersion: string }) {
   const [access, setAccess] = useState<Access>();
   const [requestedColorView, setColorView] = useState(lastColorView);
@@ -1592,6 +1629,7 @@ function Content({ bundleVersion }: { bundleVersion: string }) {
                 </div>
               )}
               <div className="mk-panel-group">
+                <PanelSectionRow><MasterBrowserInstall /></PanelSectionRow>
                 {access.public && <PanelSectionRow><ContactSupport /></PanelSectionRow>}
               </div>
             </>
