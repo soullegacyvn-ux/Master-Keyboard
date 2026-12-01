@@ -376,35 +376,45 @@ class PublicAccess:
             pass
         return None
 
-    async def refunded(self):
-        """Ask the store whether this purchase was refunded or reversed.
-
-        Only an explicit answer from the store counts. Being offline, a store
-        outage or an unknown purchase all leave the saved purchase in place.
-        """
+    async def purchase_status(self):
+        """Only an explicit store response can remove saved access."""
         purchase = (self.pack or {}).get("license")
         if not self.store or not self.device or not isinstance(purchase, str) or not DEVICE.fullmatch(purchase):
-            return False
+            return None
         try:
             async with aiohttp.ClientSession(headers=HTTP_HEADERS, timeout=aiohttp.ClientTimeout(total=15)) as session:
                 async with session.post(self.store + "/api/licenses/status",
                                         json={"license": purchase, "device": self.device},
                                         allow_redirects=False, ssl=self.https_context) as response:
                     if response.status != 200:
-                        return False
+                        return None
                     answer = await response_json(response, 4096)
         except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
-            return False
-        return isinstance(answer, dict) and answer.get("status") == "revoked"
+            return None
+        return answer.get("status") if isinstance(answer, dict) else None
+
+    async def sign_out(self):
+        if not self.store or self.pack is None:
+            return "There is no Premium purchase signed in on this device."
+        try:
+            with self.entitlement_file.open("rb") as stream:
+                envelope = json.loads(stream.read(LIMIT * 2 + 1))
+            proof = {key: envelope[key] for key in ("body", "signature")}
+            async with aiohttp.ClientSession(headers=HTTP_HEADERS, timeout=aiohttp.ClientTimeout(total=20)) as session:
+                async with session.post(self.store + "/api/licenses/sign-out", json=proof,
+                                        allow_redirects=False, ssl=self.https_context) as response:
+                    if response.status != 204:
+                        return "The store could not release this device. Try again."
+        except (aiohttp.ClientError, TimeoutError):
+            return "Could not reach the store. Check your connection and try again."
+        except (OSError, ValueError, KeyError, TypeError):
+            return "Could not read the saved purchase. Use Restore purchase with your receipt email."
+        return None
 
     def forget_purchase(self):
-        """Drop the saved purchase after the store reported a refund."""
+        self.entitlement_file.unlink(missing_ok=True)
         self.pack = None
         self.renewal = None
-        try:
-            self.entitlement_file.unlink(missing_ok=True)
-        except OSError:
-            self.logger.warning("Could not remove the refunded Master Keyboard purchase file.")
 
     async def support(self, email, message, version):
         """Send a Contact support message through the store."""

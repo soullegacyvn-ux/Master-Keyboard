@@ -1261,6 +1261,19 @@ class Plugin:
         self.change.set()
         self.checkout_change.set()
 
+    async def sign_out_purchase(self):
+        if not self.public:
+            return {"error": "Purchase sign-out is part of the Public edition."}
+        async with self.public.activation_lock:
+            error = await self.public.sign_out()
+            if error:
+                return {"error": error}
+            try:
+                self.remove_entitlement()
+            except OSError:
+                return {"error": "The device was released. Could not clear the saved purchase. Try signing out again."}
+            return {"access": await self.get_access(), "settings": self.live_settings()}
+
     async def watch_license(self):
         """Refresh a previous edition's bundle and check for explicit refunds."""
         if self.public.renewal is None:
@@ -1274,11 +1287,14 @@ class Plugin:
                             self.install_entitlement(result)
                         except (OSError, ValueError):
                             decky.logger.warning("Could not save the updated Master Keyboard collection.")
-            if self.public.pack is not None and await self.public.refunded():
+            purchase = self.public.pack
+            if purchase is not None and await self.public.purchase_status() in ("revoked", "moved"):
                 async with self.public.activation_lock:
-                    if self.public.pack is not None:
-                        decky.logger.warning("The Master Keyboard purchase was refunded. Premium is locked again.")
-                        self.remove_entitlement()
+                    if self.public.pack is purchase:
+                        try:
+                            self.remove_entitlement()
+                        except OSError:
+                            decky.logger.warning("Could not clear the inactive Master Keyboard purchase.")
             await asyncio.sleep(120 if self.public.renewal is not None else LICENSE_CHECK_INTERVAL)
 
     async def watch_checkout(self):

@@ -115,6 +115,7 @@ type Access = {
 const getAccess = callable<[], Access>("get_access");
 const getPremiumPreview = callable<[KeyShape], string>("get_premium_preview");
 const activatePurchase = callable<[string], { error: string } | { access: Access; settings: StoredSettings }>("activate_purchase");
+const signOutPurchase = callable<[], { error: string } | { access: Access; settings: StoredSettings }>("sign_out_purchase");
 const beginCheckout = callable<[], { error: string } | { access: Access; url: string }>("begin_checkout");
 const startTrial = callable<[], { error: string; access?: Access } | { access: Access; settings: StoredSettings }>("start_trial");
 const checkUpdate = callable<[boolean], { version: string } | null>("check_update");
@@ -533,6 +534,39 @@ function PurchasePanel({ access, onAccess, onActivated }: {
       {message && <div className="mk-premium-hint" role="status">{message}</div>}
       {error && <div role="alert">{error}</div>}
     </div>
+  );
+}
+
+function SignOutPurchase({ onSignedOut }: { onSignedOut: (access: Access, settings: StoredSettings) => void }) {
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function signOut() {
+    setBusy(true);
+    setError("");
+    try {
+      await pendingWrite;
+      const result = await signOutPurchase();
+      if ("error" in result) setError(result.error);
+      else onSignedOut(result.access, result.settings);
+    } catch {
+      setError("Could not sign out. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <SettingsButton label="Sign out of this device" quieter expanded={confirm} disabled={busy}
+        onClick={() => setConfirm(!confirm)} />
+      {confirm && <>
+        <div className="mk-premium-hint">Release your Premium license for another device. Your keyboard settings stay here.</div>
+        <SettingsButton label={busy ? "Signing out…" : "Confirm sign out"} disabled={busy} onClick={() => void signOut()} />
+      </>}
+      {error && <div className="mk-premium-hint" role="alert">{error}</div>}
+    </>
   );
 }
 
@@ -1164,6 +1198,7 @@ function MasterBrowserInstall() {
 
 function Content({ bundleVersion }: { bundleVersion: string }) {
   const [access, setAccess] = useState<Access>();
+  const [signedOut, setSignedOut] = useState(false);
   const [requestedColorView, setColorView] = useState(lastColorView);
   const blockColorsLost = requestedColorView === "blocks" && access?.colors_locked;
   const colorView = blockColorsLost ? undefined : requestedColorView;
@@ -1438,10 +1473,21 @@ function Content({ bundleVersion }: { bundleVersion: string }) {
               {access.public && !paid && (
                 <div ref={purchaseOptions}>
                   <PanelSectionRow>
+                    {signedOut && <div className="mk-premium-hint" role="status">
+                      This device is signed out. Use Restore purchase with your receipt email on the other device.
+                    </div>}
                     <PurchasePanel access={access} onAccess={setAccess} onActivated={showActivatedAccess} />
                   </PanelSectionRow>
                 </div>
               )}
+              {access.public && paid && <PanelSectionRow>
+                <SignOutPurchase onSignedOut={(next, stored) => {
+                  synchronizeSettings(stored);
+                  setPremiumPreview(undefined);
+                  setAccess(next);
+                  setSignedOut(true);
+                }} />
+              </PanelSectionRow>}
               <div className="mk-panel-group">
                 <PanelSectionRow>
                   <ToggleField
