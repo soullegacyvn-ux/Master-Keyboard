@@ -70,7 +70,49 @@
     const splitIcon = "data-mk-split-icon";
     const hideIcon = "data-mk-hide-icon";
     const capSelector = ":first-child";
-    const hitSelector = '[role="gridcell"] > [data-key][data-key-row]';
+    const keyHitSelector = "[data-key][data-key-row]";
+    const hitSelector = `[role="gridcell"] > ${keyHitSelector}`;
+    const effectCapSelector = `:scope > .${CSS.escape("__MK_KEY_CAP_CLASS__")}`;
+    const effectAttribute = "data-mk-key-effect";
+    const effectHostAttribute = "data-mk-key-effect-host";
+    const waveEdgeAttribute = "data-mk-key-wave-edge";
+    const keyEffects = {
+        Ripple: { duration: 340, frames: [
+            { opacity: .92, transform: "scale(.3)" },
+            { opacity: .92, transform: "scale(.84)", offset: .34 },
+            { opacity: 0, transform: "scale(1.32)" },
+        ] },
+        Glow: { duration: 390, frames: [
+            { opacity: .48 }, { opacity: .9, offset: .18 }, { opacity: .72, offset: .46 }, { opacity: 0 },
+        ] },
+        Spring: { duration: 285, frames: [
+            { translate: "0 1.5px", scale: ".99" },
+            { translate: "0 -5px", scale: "1.045", offset: .27 },
+            { translate: "0 1px", scale: ".995", offset: .64 },
+            { translate: "0 -1px", scale: "1.008", offset: .8 },
+            { translate: "0 0", scale: "1" },
+        ] },
+        Spark: { duration: 350, frames: [
+            { opacity: 0, transform: "scale(.45)" },
+            { opacity: 1, transform: "scale(1)", offset: .24 },
+            { opacity: .62, transform: "scale(1.27)", offset: .62 },
+            { opacity: 0, transform: "scale(1.48)" },
+        ] },
+        "Edge Wave": { duration: 410, easing: "linear", frames: [
+            { opacity: .82, "--mk-key-wave-angle": "-115deg" },
+            { opacity: 1, "--mk-key-wave-angle": "50deg", offset: .35 },
+            { opacity: .82, "--mk-key-wave-angle": "220deg", offset: .72 },
+            { opacity: 0, "--mk-key-wave-angle": "330deg" },
+        ] },
+    };
+    const waveEcho = { delay: 145, duration: 285, frames: [
+        { opacity: 0, transform: "scale(.68)" },
+        { opacity: .85, transform: "scale(.93)", offset: .33 },
+        { opacity: 0, transform: "scale(1.02)" },
+    ] };
+    const effectName = value => Object.hasOwn(keyEffects, value) ? value : "Standard";
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const activeKeyEffects = new Map();
     const splitBoard = `${board}[${splitAttribute}]`;
     const splitIconKeys = ["Shift", "Backspace"];
     const splitIconTargets = splitIconKeys.map(key =>
@@ -91,6 +133,98 @@
     )}")`;
     const splitStyle = document.createElement("style");
     splitStyle.textContent = `
+        @property --mk-key-wave-angle {
+            syntax: "<angle>";
+            inherits: true;
+            initial-value: -35deg;
+        }
+        ${board} ${hitSelector}[${effectHostAttribute}] {
+            position: relative;
+            overflow: visible !important;
+            z-index: 3;
+        }
+        [${effectAttribute}] {
+            position: absolute;
+            inset: 5px;
+            z-index: 8;
+            border-radius: var(--retro-face-radius, 8px);
+            pointer-events: none;
+        }
+        [${effectAttribute}="Ripple"]::before,
+        [${effectAttribute}="Ripple"]::after {
+            content: "";
+            position: absolute;
+            inset: 0;
+            border: 2px solid rgb(250 250 248 / .96);
+            border-radius: inherit;
+            box-shadow: 0 0 0 1px rgb(25 28 33 / .54), 0 0 5px rgb(255 255 255 / .46);
+        }
+        [${effectAttribute}="Ripple"]::after {
+            transform: scale(.73);
+            border-width: 1px;
+            opacity: .7;
+        }
+        [${effectAttribute}="Glow"] {
+            border: 1px solid rgb(255 255 255 / .62);
+            background: radial-gradient(ellipse at 50% 108%, rgb(255 255 255 / .58), transparent 79%);
+            box-shadow: inset 0 -2px 7px rgb(255 255 255 / .65), 0 0 9px rgb(255 255 255 / .36),
+                0 0 0 1px rgb(20 24 30 / .38);
+        }
+        [${effectAttribute}="Spark"] {
+            inset: 0;
+            filter: drop-shadow(0 0 2px #8e5e346e) drop-shadow(0 0 4px #ffce835e);
+            background:
+                radial-gradient(circle, #fff1d1 37%, transparent 65%) 67% 7% / 5px 5px no-repeat,
+                radial-gradient(circle, #ffe1a4 37%, transparent 65%) 11% 70% / 5px 5px no-repeat,
+                radial-gradient(circle, #fff7e8 37%, transparent 67%) 92% 34% / 4px 4px no-repeat;
+        }
+        [${effectAttribute}="Spark"]::before,
+        [${effectAttribute}="Spark"]::after {
+            content: "";
+            position: absolute;
+            width: 16px;
+            height: 19px;
+            left: 10%;
+            top: 2%;
+            background: linear-gradient(150deg, #fffefb 20%, #ffdf9f 93%);
+            clip-path: polygon(50% 0, 61% 36%, 100% 50%, 61% 64%, 50% 100%, 39% 64%, 0 50%, 39% 36%);
+            rotate: -13deg;
+        }
+        [${effectAttribute}="Spark"]::after {
+            width: 12px;
+            height: 14px;
+            inset: auto 10% 8% auto;
+            rotate: 17deg;
+        }
+        [${effectAttribute}="Spring"] {
+            border-bottom: 3px solid #b8f1d3;
+            box-shadow: inset 0 -4px 5px #99eab466, 0 2px 4px #244d3b88;
+        }
+        [${effectAttribute}="Edge Wave"]:not([${waveEdgeAttribute}])::before {
+            content: "";
+            position: absolute;
+            inset: -1px;
+            padding: 2px;
+            border-radius: inherit;
+            background: conic-gradient(from var(--mk-key-wave-angle), transparent 5deg 190deg,
+                rgb(230 237 248 / .13) 205deg, rgb(255 255 255 / .78) 260deg,
+                #fff 305deg, rgb(218 230 248 / .68) 332deg, transparent 353deg);
+            mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+            mask-composite: exclude;
+        }
+        [${effectAttribute}="Edge Wave"]:not([${waveEdgeAttribute}]) {
+            box-shadow: inset 0 0 6px rgb(240 244 255 / .42), 0 0 5px rgb(225 234 250 / .35);
+        }
+        [${waveEdgeAttribute}] {
+            inset: 2px;
+            transform-origin: var(--mk-wave-from);
+            background: radial-gradient(ellipse at var(--mk-wave-from), rgb(249 250 255 / .82),
+                rgb(230 237 248 / .25) 40%, transparent 73%);
+        }
+        [${waveEdgeAttribute}="left"] { --mk-wave-from: 0% 50%; }
+        [${waveEdgeAttribute}="right"] { --mk-wave-from: 100% 50%; }
+        [${waveEdgeAttribute}="top"] { --mk-wave-from: 50% 0%; }
+        [${waveEdgeAttribute}="bottom"] { --mk-wave-from: 50% 100%; }
         ${board}[${splitAttribute}] {
             --background-color: transparent !important;
             --mk-custom-pressed-well: transparent !important;
@@ -307,6 +441,8 @@
         space_cursor_swipe: settings.space_cursor_swipe === true,
         split_available: settings.split_available === true,
         split_keyboard: settings.split_keyboard === true,
+        key_press_effect: effectName(settings.key_press_effect),
+        full_key_press_motion: settings.full_key_press_motion === true,
     };
     let splitMode = typingSettings.split_available && typingSettings.split_keyboard;
     let lastCommitted = "";
@@ -324,10 +460,18 @@
         const splitChanged = typingSettings.split_available !== (next.split_available === true) ||
             typingSettings.split_keyboard !== (next.split_keyboard === true);
         for (const key of Object.keys(typingSettings)) {
+            if (key === "key_press_effect" || key === "full_key_press_motion") continue;
             const enabled = key === "space_cursor_swipe" || key.startsWith("split_")
                 ? next[key] === true : next[key] !== false;
             changed ||= typingSettings[key] !== enabled;
             typingSettings[key] = enabled;
+        }
+        const nextEffect = effectName(next.key_press_effect);
+        const fullMotion = next.full_key_press_motion === true;
+        if (typingSettings.key_press_effect !== nextEffect || typingSettings.full_key_press_motion !== fullMotion) {
+            typingSettings.key_press_effect = nextEffect;
+            typingSettings.full_key_press_motion = fullMotion;
+            clearKeyEffects();
         }
         if (changed) {
             if (!typingSettings.space_cursor_swipe) clearSpaceGesture();
@@ -343,6 +487,109 @@
                 keyboardComponent.forceUpdate();
             }
             showControls();
+        }
+    }
+
+    function clearKeyEffects() {
+        for (const hit of activeKeyEffects.keys()) stopKeyEffect(hit);
+    }
+
+    function stopKeyEffect(hit) {
+        const effect = activeKeyEffects.get(hit);
+        if (!effect) return;
+        effect.clean();
+        effect.animation.cancel();
+    }
+
+    function waveNeighbors(hit) {
+        const cell = hit.parentElement;
+        const row = cell.parentElement;
+        if (!row?.matches('[role="row"]')) return [];
+        const rect = hit.getBoundingClientRect();
+        if (!rect.width || !rect.height) return [];
+
+        const neighbors = [];
+        const maxGap = Math.max(12, rect.height * .52);
+        for (const sibling of [cell.previousElementSibling, cell.nextElementSibling]) {
+            const candidate = sibling?.querySelector(`:scope > ${keyHitSelector}`);
+            const box = candidate?.getBoundingClientRect();
+            if (!box?.width || !box.height) continue;
+            const gap = Math.max(rect.left - box.right, box.left - rect.right);
+            if (gap <= maxGap) neighbors.push([candidate, box.left < rect.left ? "right" : "left"]);
+        }
+        for (const [adjacent, edge] of [[row.previousElementSibling, "bottom"], [row.nextElementSibling, "top"]]) {
+            if (!adjacent?.matches('[role="row"]')) continue;
+            let closest;
+            let shortest = Infinity;
+            for (const candidate of adjacent.querySelectorAll(hitSelector)) {
+                const box = candidate.getBoundingClientRect();
+                if (!box.width || !box.height) continue;
+                const overlap = Math.min(box.right, rect.right) - Math.max(box.left, rect.left);
+                const gap = Math.max(rect.top - box.bottom, box.top - rect.bottom);
+                if (overlap < Math.min(box.width, rect.width) * .24 || gap > maxGap) continue;
+                const distance = Math.abs(box.left + box.right - rect.left - rect.right);
+                if (distance < shortest) {
+                    shortest = distance;
+                    closest = candidate;
+                }
+            }
+            if (closest) neighbors.push([closest, edge]);
+        }
+        return neighbors;
+    }
+
+    function playKeyEffect(component, target) {
+        const name = typingSettings.key_press_effect;
+        if (name === "Standard") return;
+        const hit = target?.closest?.(hitSelector);
+        if (!hit || hit.closest(board) !== component.m_keyboardDiv) return;
+        const cap = hit.querySelector(effectCapSelector);
+        if (!cap) return;
+        const reduced = reduceMotion.matches && !typingSettings.full_key_press_motion;
+        const neighbors = name === "Edge Wave" && !reduced ? waveNeighbors(hit) : [];
+        showKeyEffect(hit, cap, name, reduced);
+        for (const [neighbor, edge] of neighbors) showKeyEffect(neighbor, null, name, reduced, edge);
+    }
+
+    function showKeyEffect(hit, cap, name, reduced, edge) {
+        const current = activeKeyEffects.get(hit);
+        if (edge && current && !current.edge) return;
+        stopKeyEffect(hit);
+        if (activeKeyEffects.size >= 10) {
+            const echo = [...activeKeyEffects].find(([, effect]) => effect.edge);
+            if (edge && !echo) return;
+            stopKeyEffect(echo?.[0] ?? activeKeyEffects.keys().next().value);
+        }
+
+        const layer = name === "Spring" && !reduced ? null : document.createElement("span");
+        if (layer) {
+            layer.setAttribute(effectAttribute, name);
+            if (edge) layer.setAttribute(waveEdgeAttribute, edge);
+            layer.setAttribute("aria-hidden", "true");
+            hit.append(layer);
+        }
+        const { frames, duration, delay = 0, easing = "ease-out" } = reduced
+            ? { frames: [{ opacity: .86 }, { opacity: .77, offset: .42 }, { opacity: 0 }], duration: 230 }
+            : edge ? waveEcho : keyEffects[name];
+        hit.setAttribute(effectHostAttribute, "");
+        try {
+            const animation = (layer ?? cap).animate(frames, { duration, delay, easing, fill: "backwards" });
+            const deadline = window.setTimeout(() => {
+                if (activeKeyEffects.get(hit)?.animation === animation) stopKeyEffect(hit);
+            }, delay + duration + 60);
+            const clean = () => {
+                clearTimeout(deadline);
+                layer?.remove();
+                if (activeKeyEffects.get(hit)?.animation === animation) {
+                    activeKeyEffects.delete(hit);
+                    hit.removeAttribute(effectHostAttribute);
+                }
+            };
+            activeKeyEffects.set(hit, { animation, clean, edge });
+            void animation.finished.then(clean, clean);
+        } catch {
+            layer?.remove();
+            hit.removeAttribute(effectHostAttribute);
         }
     }
 
@@ -1173,6 +1420,7 @@
                 typeof prototype.TypeKeyInternal !== "function" || !component.state?.standardLayout) continue;
             const render = prototype.RenderStandardKeyboard;
             const type = prototype.TypeKeyInternal;
+            const press = prototype.TypeKey;
             const updateTouch = prototype.ToggleStatesUpdate;
             const update = prototype.componentDidUpdate;
             const unmount = prototype.componentWillUnmount;
@@ -1182,6 +1430,14 @@
                 const rendered = layout?.name === "qwerty" ? layoutFor(this, layout) : layout;
                 layer.rendered = rendered === layout ? null : layer.secondary ? "fn" : "typing";
                 return render.call(this, rendered);
+            };
+            const pressLayer = function(target, ...args) {
+                try {
+                    playKeyEffect(this, target);
+                } catch {
+                    // A visual effect must never interrupt Steam's input handler.
+                }
+                return press.call(this, target, ...args);
             };
             const typeLayer = function(options) {
                 watchManager(this);
@@ -1296,6 +1552,7 @@
                 this.m_keyboardDiv?.removeAttribute(layoutAttribute);
                 if (bandKeyboard === this.m_keyboardDiv) trackSpaceBands(undefined);
                 if (keyboardComponent === this) keyboardComponent = undefined;
+                clearKeyEffects();
                 removeControls();
                 stateFor.delete(this);
                 if (managerPatch?.component === this) unwatchManager();
@@ -1304,11 +1561,12 @@
             };
             prototype.RenderStandardKeyboard = renderLayer;
             prototype.TypeKeyInternal = typeLayer;
+            if (typeof press === "function") prototype.TypeKey = pressLayer;
             if (typeof updateTouch === "function") prototype.ToggleStatesUpdate = updateTouchLayer;
             prototype.componentDidUpdate = updateLayer;
             prototype.componentWillUnmount = unmountLayer;
-            patch = { prototype, render, type, updateTouch, update, unmount,
-                renderLayer, typeLayer, updateTouchLayer, updateLayer, unmountLayer };
+            patch = { prototype, render, type, press, updateTouch, update, unmount,
+                renderLayer, typeLayer, pressLayer, updateTouchLayer, updateLayer, unmountLayer };
             watchManager(component);
             showControls();
             observer.disconnect();
@@ -1343,6 +1601,7 @@
             focusObserver.disconnect();
             spaceTouchListeners.abort();
             clearSpaceGesture();
+            clearKeyEffects();
             trackSpaceBands(undefined);
             document.querySelectorAll(`[${focusAttribute}]`).forEach(node => node.removeAttribute(focusAttribute));
             document.querySelectorAll(`[${layoutAttribute}]`).forEach(node => node.removeAttribute(layoutAttribute));
@@ -1354,10 +1613,11 @@
             document.removeEventListener("pointerdown", resetOnOutsidePointer, true);
             unwatchManager();
             if (patch) {
-                const { prototype, render, type, updateTouch, update, unmount,
-                    renderLayer, typeLayer, updateTouchLayer, updateLayer, unmountLayer } = patch;
+                const { prototype, render, type, press, updateTouch, update, unmount,
+                    renderLayer, typeLayer, pressLayer, updateTouchLayer, updateLayer, unmountLayer } = patch;
                 if (prototype.RenderStandardKeyboard === renderLayer) prototype.RenderStandardKeyboard = render;
                 if (prototype.TypeKeyInternal === typeLayer) prototype.TypeKeyInternal = type;
+                if (prototype.TypeKey === pressLayer) prototype.TypeKey = press;
                 if (prototype.ToggleStatesUpdate === updateTouchLayer) prototype.ToggleStatesUpdate = updateTouch;
                 if (prototype.componentDidUpdate === updateLayer) {
                     if (update) prototype.componentDidUpdate = update;
@@ -1382,6 +1642,7 @@
     };
     observer.observe(document.documentElement, { childList: true, subtree: true });
     focusObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class"], subtree: true });
+    reduceMotion.addEventListener("change", clearKeyEffects, { signal: spaceTouchListeners.signal });
     document.addEventListener("pointerdown", resetOnOutsidePointer, true);
     const spaceTouchOptions = { capture: true, passive: false, signal: spaceTouchListeners.signal };
     document.addEventListener("touchstart", startSpaceTouch, spaceTouchOptions);

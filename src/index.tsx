@@ -25,6 +25,8 @@ type KeyShape = keyof typeof profiles;
 type ExtraShape = Exclude<KeyShape, "Sculpted" | "Square">;
 type TypingSound = "Clicky" | "Thock" | "Soft" | "Steam" | "Off";
 const typingSounds: TypingSound[] = ["Clicky", "Thock", "Soft", "Steam", "Off"];
+const keyPressEffects = ["Standard", "Ripple", "Glow", "Spring", "Spark", "Edge Wave"] as const;
+type KeyPressEffect = (typeof keyPressEffects)[number];
 
 const keyboardHeights = [-20, -16, -12, -8, -4, 0, 4, 8] as const;
 type KeyboardHeight = (typeof keyboardHeights)[number];
@@ -77,6 +79,8 @@ interface Settings {
   background_transparency?: number | null;
   typing_sound: boolean;
   typing_sound_style?: TypingSound | null;
+  key_press_effect?: KeyPressEffect;
+  full_key_press_motion?: boolean;
   typing_preview?: boolean;
   split_keyboard?: boolean;
   shift_double_tap_lock?: boolean;
@@ -1568,7 +1572,7 @@ function Content({ bundleVersion }: { bundleVersion: string }) {
                 </div>
               </section>
               <section className="mk-panel-group" aria-labelledby="mk-layout-sound">
-                <h2 className="mk-section-title" id="mk-layout-sound">Layout &amp; sound</h2>
+                <h2 className="mk-section-title" id="mk-layout-sound">Layout &amp; feedback</h2>
                 <PanelSectionRow>
                   <SliderField
                     label="Keyboard height"
@@ -1613,6 +1617,31 @@ function Content({ bundleVersion }: { bundleVersion: string }) {
                     onChange={(option) => update({ typing_sound_style: option.data })}
                   />
                 </PanelSectionRow>
+                <PanelSectionRow>
+                  <SettingPicker
+                    label="Key press effect"
+                    selectedOption={settings.key_press_effect ?? "Standard"}
+                    rgOptions={keyPressEffects.map((effect) => ({
+                      data: effect,
+                      label: effect,
+                      locked: effect !== "Standard" && !access.active,
+                    }))}
+                    onChange={({ data }) => {
+                      if (data === "Standard" || access.active) update({ key_press_effect: data });
+                      else goToPremium();
+                    }}
+                  />
+                </PanelSectionRow>
+                {access.active && settings.key_press_effect && settings.key_press_effect !== "Standard" && (
+                  <PanelSectionRow>
+                    <ToggleField label="Full effect motion"
+                      description="Play the selected animation even when Steam requests reduced motion."
+                      bottomSeparator="none"
+                      checked={settings.full_key_press_motion ?? false}
+                      onChange={(full_key_press_motion) => update({ full_key_press_motion })}
+                    />
+                  </PanelSectionRow>
+                )}
                 <PanelSectionRow>
                   <ToggleField
                     label="Typing preview"

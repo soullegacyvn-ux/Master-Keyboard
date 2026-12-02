@@ -45,6 +45,7 @@ RETIRED_SHAPES = {
 }
 LEGACY_COLOR_SETTINGS = {"Sculpted": "block_colors", "Square": "square_block_colors"}
 TYPING_SOUNDS = ("Clicky", "Thock", "Soft", "Steam", "Off")
+KEY_PRESS_EFFECTS = ("Standard", "Ripple", "Glow", "Spring", "Spark", "Edge Wave")
 FOCUS_PALETTES = {
     "Purple": ("#c46fba", "#925088", "#b16ca4", "#692f60", "#f2b6e887", "#21151e", "#e0a9f0"),
     "Blue": ("#72b4f3", "#477eae", "#6a9ace", "#385d8e", "#bbdefb91", "#111f31", "#a5d5ff"),
@@ -57,6 +58,7 @@ HEX_COLOR = re.compile(r"#[0-9A-Fa-f]{6}")
 FOCUS_VARIABLES = ("face", "dark", "rim-light", "rim-dark", "highlight", "ink", "outline")
 CHOICES = {
     "shape": SHAPES,
+    "key_press_effect": KEY_PRESS_EFFECTS,
 }
 TYPING_SHORTCUTS = ("shift_double_tap_lock", "double_space_period", "sentence_capitalization")
 DEFAULTS = {
@@ -69,6 +71,8 @@ DEFAULTS = {
     "background_transparency": None,
     "typing_sound": True,
     "typing_sound_style": None,
+    "key_press_effect": "Standard",
+    "full_key_press_motion": False,
     "typing_preview": False,
     "split_keyboard": False,
     **dict.fromkeys(TYPING_SHORTCUTS, True),
@@ -1020,8 +1024,12 @@ class Plugin:
         self.render_lock = None
         if self.settings["enabled"] and not self.acquire_renderer():
             self.settings["enabled"] = False
-        self.reference_script = (assets / "reference-layout.js").read_text(encoding="utf-8").replace(
-            '"__MK_BACKEND_NAME__"', json.dumps(PLUGIN_NAME))
+        cap_class = self.theme.aliases["virtualkeyboard_KeyboardKey_2KhPX"]
+        self.reference_script = (
+            (assets / "reference-layout.js").read_text(encoding="utf-8")
+            .replace('"__MK_BACKEND_NAME__"', json.dumps(PLUGIN_NAME))
+            .replace('"__MK_KEY_CAP_CLASS__"', json.dumps(cap_class))
+        )
         self.reference_revision = hashlib.sha256(self.reference_script.encode()).hexdigest()
         self.desired = self.theme.stylesheet(self.live_settings())
         self.change = asyncio.Event()
@@ -1083,11 +1091,15 @@ class Plugin:
 
     @property
     def colors_locked(self):
-        return bool(self.public and self.public.effective_pack is None)
+        return bool(self.public and not self.premium_active)
+
+    @property
+    def premium_active(self):
+        return self.public is not None and self.public.effective_pack is not None
 
     @property
     def split_available(self):
-        return self.public is not None and self.public.effective_pack is not None
+        return self.premium_active
 
     def _public_theme(self):
         return Theme(self.theme_dir, self.public.unlocked, (self.public.effective_pack or {}).get("sheets"),
@@ -1100,8 +1112,12 @@ class Plugin:
         if self.colors_locked:
             # The saved colours stay on disk and come back when Premium is unlocked.
             settings = {**settings, **{key: DEFAULTS[key] for key in PREMIUM_COLOR_SETTINGS}}
-        if not self.split_available and settings["split_keyboard"]:
-            settings = {**settings, "split_keyboard": False}
+        if not self.premium_active:
+            settings = {
+                **settings, "split_keyboard": False,
+                "key_press_effect": DEFAULTS["key_press_effect"],
+                "full_key_press_motion": DEFAULTS["full_key_press_motion"],
+            }
         return settings
 
     async def get_access(self):
@@ -1336,6 +1352,9 @@ class Plugin:
         requested = validate_settings(options)
         if self.colors_locked:
             requested = {key: value for key, value in requested.items() if key not in PREMIUM_COLOR_SETTINGS}
+        if not self.premium_active:
+            requested.pop("key_press_effect", None)
+            requested.pop("full_key_press_motion", None)
         preview_settings = {**self.live_settings(), **requested}
         if self.public and preview_settings["shape"] not in self.public.unlocked:
             raise ValueError("This theme is available as a Premium preview.")
@@ -1348,8 +1367,10 @@ class Plugin:
             raise ValueError("Unlock this Premium theme before using it.")
         if self.colors_locked:
             patch = {key: value for key, value in patch.items() if key not in PREMIUM_COLOR_SETTINGS}
-        if not self.split_available:
+        if not self.premium_active:
             patch.pop("split_keyboard", None)
+            patch.pop("key_press_effect", None)
+            patch.pop("full_key_press_motion", None)
         next_settings = {**self.settings, **patch}
         if next_settings != self.settings:
             desired = self.theme.stylesheet(self.live_settings(next_settings))
@@ -1441,10 +1462,13 @@ class Plugin:
             async with client.get(STEAM_TARGETS_URL, allow_redirects=False) as response:
                 response.raise_for_status()
                 targets = await response.json()
-            typing_shortcuts = {name: self.settings[name] for name in TYPING_SHORTCUTS}
+            settings = self.live_settings()
+            typing_shortcuts = {
+                name: settings[name] for name in (*TYPING_SHORTCUTS, "key_press_effect", "full_key_press_motion")
+            }
             typing_shortcuts["space_cursor_swipe"] = self.split_available
             typing_shortcuts["split_available"] = self.split_available
-            typing_shortcuts["split_keyboard"] = typing_shortcuts["split_available"] and self.settings["split_keyboard"]
+            typing_shortcuts["split_keyboard"] = typing_shortcuts["split_available"] and settings["split_keyboard"]
             updates = [
                 style_page(client, url, css, revision, preset not in (None, "Off"),
                            self.reference_script,

@@ -13,6 +13,7 @@ Master Keyboard redesigns Steam’s on-screen keyboard for **Bazzite and SteamOS
 - **Text editing.** Select all, cut, copy, paste, undo and redo with dedicated buttons. Tap Ctrl or Alt to hold it for a shortcut.
 - **Typing preview.** See the text you’re typing above the keyboard. Premium adds gestures for moving the cursor and selecting text.
 - **Split Keyboard · Premium.** Bring the keys within reach of both thumbs in Gaming Mode.
+- **Key press effects · Premium.** Choose Ripple, Glow, Spring, Spark or Edge Wave under **Layout & feedback → Key press effect**. Edge Wave travels around the pressed key’s edge and reaches neighboring keys in full motion. Select Standard for Steam's usual press feedback. When Steam requests reduced motion, effects fade in place unless **Full effect motion** is enabled.
 - **Visible controller feedback.** A filled focus color shows your selected key. Pressed and held keys sink and darken.
 - **Custom appearance and sound.** Adjust the keyboard height, theme colors, background opacity, focus color and typing sound.
 
@@ -26,7 +27,7 @@ Switch between Full and Split with the layout icon beside Typing Preview. The Sp
 
 ### Space gestures · Premium
 
-In Gaming Mode, open **Decky → Master Keyboard → Layout & sound** and turn on **Typing preview**. This enables both gestures on **v1.2.11 or later** with Premium active. The **Preview on/off** button at the upper left of the keyboard also controls whether the gestures are available.
+In Gaming Mode, open **Decky → Master Keyboard → Layout & feedback** and turn on **Typing preview**. The **Preview on/off** button at the upper left of the keyboard also controls whether the gestures are available.
 
 ![Swipe horizontally on Space to move the cursor within your text. Tap Space to type one space.](docs/features/space-swipe.png)
 
@@ -74,7 +75,7 @@ Master Keyboard includes six ready-to-use themes and previews of fourteen additi
 
 ### 24-hour Premium trial
 
-Open **Decky → Master Keyboard** and choose **Start free trial** if the offer is available. Split Keyboard, Premium themes, color schemes, and Space gestures unlock for 24 hours. The trial does not require payment details.
+Open **Decky → Master Keyboard** and choose **Start free trial** if the offer is available. Split Keyboard, Premium themes, color schemes, key press effects, and Space gestures unlock for 24 hours. The trial does not require payment details.
 
 The panel shows the time remaining and an **Unlock Now** button for lifetime Premium. **Restore purchase** is available if you already have a license. When the trial ends, the keyboard returns to Free and keeps your saved preferences.
 
