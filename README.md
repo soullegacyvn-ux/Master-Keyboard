@@ -13,7 +13,7 @@ Master Keyboard redesigns Steam’s on-screen keyboard for **Bazzite and SteamOS
 - **Text editing.** Select all, cut, copy, paste, undo and redo with dedicated buttons. Tap Ctrl or Alt to hold it for a shortcut.
 - **Typing preview.** See the text you’re typing above the keyboard. Premium adds gestures for moving the cursor and selecting text.
 - **Split Keyboard · Premium.** Bring the keys within reach of both thumbs in Gaming Mode.
-- **Key press effects · Premium.** Choose Ripple, Glow, Spring, Spark or Edge Wave under **Layout & feedback → Key press effect**. Edge Wave travels around the pressed key’s edge and reaches neighboring keys in full motion. Select Standard for Steam's usual press feedback. When Steam requests reduced motion, effects fade in place unless **Full effect motion** is enabled.
+- **Key press effects · Premium.** Choose RGB Flash, RGB Underglow, Spring, Spark or Edge Wave under **Layout & feedback → Key press effect**. With full motion, RGB Underglow sends a line of color beneath nearby keys in the same row. Edge Wave reaches neighboring keys on four sides. Saved Ripple and Glow selections move to RGB Flash and RGB Underglow, respectively. Select Standard for Steam's usual press feedback. When Steam requests reduced motion, effects fade in place unless **Full effect motion** is enabled.
 - **Visible controller feedback.** A filled focus color shows your selected key. Pressed and held keys sink and darken.
 - **Custom appearance and sound.** Adjust the keyboard height, theme colors, background opacity, focus color and typing sound.
 

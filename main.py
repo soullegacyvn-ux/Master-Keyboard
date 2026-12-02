@@ -45,7 +45,8 @@ RETIRED_SHAPES = {
 }
 LEGACY_COLOR_SETTINGS = {"Sculpted": "block_colors", "Square": "square_block_colors"}
 TYPING_SOUNDS = ("Clicky", "Thock", "Soft", "Steam", "Off")
-KEY_PRESS_EFFECTS = ("Standard", "Ripple", "Glow", "Spring", "Spark", "Edge Wave")
+KEY_PRESS_EFFECTS = ("Standard", "RGB Flash", "RGB Underglow", "Spring", "Spark", "Edge Wave")
+LEGACY_KEY_PRESS_EFFECTS = {"Ripple": "RGB Flash", "Glow": "RGB Underglow"}
 FOCUS_PALETTES = {
     "Purple": ("#c46fba", "#925088", "#b16ca4", "#692f60", "#f2b6e887", "#21151e", "#e0a9f0"),
     "Blue": ("#72b4f3", "#477eae", "#6a9ace", "#385d8e", "#bbdefb91", "#111f31", "#a5d5ff"),
@@ -123,6 +124,8 @@ def validate_settings(settings):
                 if key not in ("shift_animation", "shift_effect")}
     if isinstance(shape := settings.get("shape"), str) and shape in RETIRED_SHAPES:
         settings["shape"] = RETIRED_SHAPES[shape]
+    if isinstance(effect := settings.get("key_press_effect"), str) and effect in LEGACY_KEY_PRESS_EFFECTS:
+        settings["key_press_effect"] = LEGACY_KEY_PRESS_EFFECTS[effect]
     if isinstance(overrides := settings.get("style_block_colors"), dict):
         settings["style_block_colors"] = {shape: colors for shape, colors in overrides.items() if shape not in RETIRED_SHAPES}
     for key, value in settings.items():
@@ -1025,10 +1028,14 @@ class Plugin:
         if self.settings["enabled"] and not self.acquire_renderer():
             self.settings["enabled"] = False
         cap_class = self.theme.aliases["virtualkeyboard_KeyboardKey_2KhPX"]
+        legend_hints = [self.theme.aliases[name] for name in (
+            "virtualkeyboard_ShiftedLabel_3FZuk", "virtualkeyboard_InactiveLabel_1lPIY", "virtualkeyboard_AltGrLabel_21WhT",
+        )]
         self.reference_script = (
             (assets / "reference-layout.js").read_text(encoding="utf-8")
             .replace('"__MK_BACKEND_NAME__"', json.dumps(PLUGIN_NAME))
             .replace('"__MK_KEY_CAP_CLASS__"', json.dumps(cap_class))
+            .replace('["__MK_EFFECT_LEGEND_HINTS__"]', json.dumps(legend_hints))
         )
         self.reference_revision = hashlib.sha256(self.reference_script.encode()).hexdigest()
         self.desired = self.theme.stylesheet(self.live_settings())
@@ -1443,17 +1450,21 @@ class Plugin:
             while True:
                 self._expire_trial()
                 self.change.clear()
-                preset = self.settings["typing_sound_style"]
-                if preset is None:
-                    preset = "Clicky" if self.settings["typing_sound"] else "Steam"
                 if self.render_lock is not None:
+                    preset = self.settings["typing_sound_style"]
+                    if preset is None:
+                        preset = "Clicky" if self.settings["typing_sound"] else "Steam"
                     css, revision = self.desired
                     await self.reconcile(client, css, revision, preset)
                     if not revision and not self.settings["enabled"]:
                         self.release_renderer()
+                trial_active = self.public and self.public.trial_pack is not None
+                if self.render_lock is None and not trial_active:
+                    await self.change.wait()
+                    continue
                 with suppress(TimeoutError):
                     delay = POLL_INTERVAL
-                    if self.public and self.public.trial_pack is not None:
+                    if trial_active:
                         delay = min(delay, self.public.trial_remaining)
                     await asyncio.wait_for(self.change.wait(), delay)
 

@@ -25,7 +25,7 @@ type KeyShape = keyof typeof profiles;
 type ExtraShape = Exclude<KeyShape, "Sculpted" | "Square">;
 type TypingSound = "Clicky" | "Thock" | "Soft" | "Steam" | "Off";
 const typingSounds: TypingSound[] = ["Clicky", "Thock", "Soft", "Steam", "Off"];
-const keyPressEffects = ["Standard", "Ripple", "Glow", "Spring", "Spark", "Edge Wave"] as const;
+const keyPressEffects = ["Standard", "RGB Flash", "RGB Underglow", "Spring", "Spark", "Edge Wave"] as const;
 type KeyPressEffect = (typeof keyPressEffects)[number];
 
 const keyboardHeights = [-20, -16, -12, -8, -4, 0, 4, 8] as const;
