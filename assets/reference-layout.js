@@ -79,22 +79,32 @@
     const effectHostAttribute = "data-mk-key-effect-host";
     const flashLegendAttribute = "data-mk-key-flash-legend";
     const waveEdgeAttribute = "data-mk-key-wave-edge";
-    const underglowFlowAttribute = "data-mk-rgb-underglow-flow";
+    const underglowSideAttribute = "data-mk-rgb-underglow-side";
+    const underglowRailClass = "mk-rgb-underglow-rail";
+    const underglowPulseAttribute = "data-mk-rgb-underglow-pulse";
+    const underglowBloomClass = "mk-rgb-underglow-bloom";
+    const underglowRadius = 32;
+    const underglowDuration = 380;
+    const maxUnderglowTracks = 3;
+    // Position and taper are sampled together so Chromium can animate the painted pulse's transform.
+    const underglowSamples = [
+        [0, 32, 0], [.275, 30, 0], [.36, 27.4, .515], [.44, 25, 1],
+        [.53, 22.75, 1], [.62, 20.5, 1], [.72, 18, 1], [.81, 15, 1], [.9, 12, 1], [1, 8, 1],
+    ].map(([offset, radius, opacity]) => ({ offset, radius, opacity, distance: offset * (.12 + .88 * offset) }));
     const keyEffects = {
         "RGB Flash": { duration: 325, frames: [
             { opacity: .74 }, { opacity: .95, offset: .17 }, { opacity: .56, offset: .49 }, { opacity: 0 },
         ] },
-        "RGB Underglow": { duration: 475, easing: "linear", frames: [
-            { opacity: .74, "--mk-rgb-underglow-angle": "-65deg", "--mk-rgb-underglow-spread": "0px" },
-            { opacity: 1, "--mk-rgb-underglow-angle": "10deg", "--mk-rgb-underglow-spread": "2px", offset: .22 },
-            { opacity: .9, "--mk-rgb-underglow-angle": "165deg", "--mk-rgb-underglow-spread": "4px", offset: .64 },
-            { opacity: 0, "--mk-rgb-underglow-angle": "300deg", "--mk-rgb-underglow-spread": "6px" },
+        "RGB Underglow": { duration: underglowDuration, easing: "linear", frames: [
+            { opacity: .74 }, { opacity: 1, offset: .275 }, { opacity: .96, offset: .44 },
+            { opacity: .74, offset: .72 }, { opacity: .45, offset: .9 }, { opacity: 0 },
         ] },
-        Spring: { duration: 285, frames: [
-            { translate: "0 1.5px", scale: ".99" },
-            { translate: "0 -5px", scale: "1.045", offset: .27 },
-            { translate: "0 1px", scale: ".995", offset: .64 },
-            { translate: "0 -1px", scale: "1.008", offset: .8 },
+        Spring: { duration: 295, easing: "linear", frames: [
+            { translate: "0 3.5%", scale: ".94 .86", easing: "cubic-bezier(.2, .75, .28, 1)" },
+            { translate: "0 -1.25%", scale: ".992 .97", offset: .32, easing: "ease-in-out" },
+            { translate: "0 1.6%", scale: ".975 .936", offset: .55, easing: "ease-out" },
+            { translate: "0 -.45%", scale: ".998 .988", offset: .76 },
+            { translate: "0 .3%", scale: ".997 .988", offset: .88 },
             { translate: "0 0", scale: "1" },
         ] },
         Spark: { duration: 350, frames: [
@@ -103,11 +113,11 @@
             { opacity: .62, transform: "scale(1.27)", offset: .62 },
             { opacity: 0, transform: "scale(1.48)" },
         ] },
-        "Edge Wave": { duration: 410, easing: "linear", frames: [
-            { opacity: .82, "--mk-key-wave-angle": "-115deg" },
-            { opacity: 1, "--mk-key-wave-angle": "50deg", offset: .35 },
-            { opacity: .82, "--mk-key-wave-angle": "220deg", offset: .72 },
-            { opacity: 0, "--mk-key-wave-angle": "330deg" },
+        "Edge Wave": { duration: 380, frames: [
+            { opacity: .68, transform: "scale(.82)" },
+            { opacity: .93, transform: "scale(1)", offset: .24 },
+            { opacity: .54, transform: "scale(1.13)", offset: .58 },
+            { opacity: 0, transform: "scale(1.24)" },
         ] },
     };
     const flashLegend = { duration: 365, frames: [
@@ -116,21 +126,18 @@
         { color: "#effeff", textShadow: "-1px 0 2px #ff7fbd80, 1px 0 2px #7bf4e59c, 0 0 5px #9ca8ffa3, 0 0 2px #fff8", offset: .61 },
         { offset: 1 },
     ] };
-    const waveEcho = { delay: 145, duration: 285, frames: [
-        { opacity: 0, transform: "scale(.68)" },
-        { opacity: .85, transform: "scale(.93)", offset: .33 },
-        { opacity: 0, transform: "scale(1.02)" },
-    ] };
-    const underglowFlow = { duration: 295, easing: "linear", frames: [
-        { opacity: 0, "--mk-rgb-underglow-flow-position": "0%" },
-        { opacity: 1, "--mk-rgb-underglow-flow-position": "22%", offset: .22 },
-        { opacity: .86, "--mk-rgb-underglow-flow-position": "72%", offset: .53 },
-        { opacity: .53, "--mk-rgb-underglow-flow-position": "100%", offset: .8 },
-        { opacity: 0, "--mk-rgb-underglow-flow-position": "100%" },
+    const waveEcho = { delay: 90, duration: 285, frames: [
+        { opacity: 0, transform: "scale(.84)" },
+        { opacity: .84, transform: "scale(1)", offset: .3 },
+        { opacity: .40, transform: "scale(1.09)", offset: .7 },
+        { opacity: 0, transform: "scale(1.17)" },
     ] };
     const effectName = value => Object.hasOwn(keyEffects, value) ? value : "Standard";
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const activeKeyEffects = new Map();
+    const pendingKeyEffects = new Map();
+    const maxVisualPressesPerFrame = 3;
+    let keyEffectFrame = 0;
     const waveRectLifetime = 250;
     let waveKeyboard;
     let waveKeyboardRect;
@@ -157,28 +164,10 @@
     )}")`;
     const splitStyle = document.createElement("style");
     splitStyle.textContent = `
-        @property --mk-key-wave-angle {
-            syntax: "<angle>";
-            inherits: true;
-            initial-value: -35deg;
-        }
-        @property --mk-rgb-underglow-angle {
-            syntax: "<angle>";
-            inherits: true;
-            initial-value: -65deg;
-        }
-        @property --mk-rgb-underglow-spread {
-            syntax: "<length>";
-            inherits: true;
-            initial-value: 2px;
-        }
-        @property --mk-rgb-underglow-flow-position {
-            syntax: "<percentage>";
-            inherits: true;
-            initial-value: 0%;
-        }
         ${board} ${hitSelector}[${effectHostAttribute}] {
             position: relative;
+        }
+        ${board} ${hitSelector}[${effectHostAttribute}]:not([${effectHostAttribute}="Spring"]) {
             overflow: visible !important;
             z-index: 3;
         }
@@ -200,62 +189,63 @@
             box-shadow: inset 3px 0 8px #f585c382, inset -3px 0 8px #7be9ff82, 0 0 5px #a89aff66;
         }
         [${effectAttribute}="RGB Underglow"] {
-            --mk-rgb-underglow-colors: conic-gradient(from var(--mk-rgb-underglow-angle),
-                transparent 0deg 113deg, rgb(123 224 255 / .20) 137deg, #81edff 166deg,
-                #9b87ff 205deg, #ee8cde 234deg, #ffc484 262deg, #92f4c4 291deg,
-                rgb(120 213 255 / .51) 323deg, transparent 352deg);
             inset: 4px 4px 3px;
             z-index: -1;
+            opacity: 0;
         }
-        [${effectAttribute}="RGB Underglow"]::before,
-        [${effectAttribute}="RGB Underglow"]::after {
+        [${underglowSideAttribute}="top"] {
+            inset-block: 3px 4px;
+            scale: 1 -1;
+        }
+        .${underglowRailClass} {
+            position: absolute;
+            inset-inline: -7px;
+            inset-block-end: -7.5px;
+            height: 7px;
+            overflow: clip;
+        }
+        [${underglowPulseAttribute}] {
+            --mk-rgb-pulse-center: rgb(252 205 246 / .96);
+            --mk-rgb-pulse-color: rgb(239 150 218 / .82);
+            position: absolute;
+            inset: 0 auto 0 0;
+            width: ${2 * underglowRadius}px;
+            opacity: 0;
+            background: radial-gradient(ellipse closest-side,
+                color-mix(in srgb, var(--mk-rgb-pulse-color) 54%, transparent), transparent);
+        }
+        [${underglowPulseAttribute}="left"] {
+            --mk-rgb-pulse-center: rgb(183 244 255 / .97);
+            --mk-rgb-pulse-color: rgb(153 165 254 / .85);
+        }
+        [${underglowPulseAttribute}="right"] {
+            --mk-rgb-pulse-center: rgb(255 223 177 / .97);
+            --mk-rgb-pulse-color: rgb(230 152 241 / .85);
+        }
+        [${underglowPulseAttribute}="static"] {
+            left: 50%;
+            transform: translateX(-50%) scaleX(.5);
+            opacity: 1;
+        }
+        [${underglowPulseAttribute}]::after {
             content: "";
             position: absolute;
+            inset: 2.5px 0 auto;
+            height: 2px;
+            background: radial-gradient(ellipse 50% 145%,
+                var(--mk-rgb-pulse-center) 16%, var(--mk-rgb-pulse-color) 52%, transparent 100%);
         }
-        [${effectAttribute}="RGB Underglow"]::before {
-            inset: calc(1px - var(--mk-rgb-underglow-spread)) calc(-2px - var(--mk-rgb-underglow-spread))
-                calc(-5px - var(--mk-rgb-underglow-spread));
-            border-radius: calc(12px + var(--mk-rgb-underglow-spread));
-            background: var(--mk-rgb-underglow-colors);
-            filter: blur(5px);
-            opacity: .78;
-        }
-        [${effectAttribute}="RGB Underglow"]::after {
-            inset: auto -4px calc(-8px - var(--mk-rgb-underglow-spread) * .4);
-            height: 19px;
-            background: linear-gradient(90deg, #7de1f4, #a88dfb 32%, #ed8cc7 62%, #ffc681 82%, #78e5b8);
-            mask-image: radial-gradient(ellipse closest-side, black 30%, rgb(0 0 0 / .73) 57%, transparent 100%);
-            filter: blur(4px);
-            opacity: .86;
-        }
-        ${board} > :nth-last-child(1 of [role="row"]) [${effectAttribute}="RGB Underglow"]::before {
-            inset-block-start: calc(-4px - var(--mk-rgb-underglow-spread));
-            inset-block-end: calc(-2px - var(--mk-rgb-underglow-spread));
-        }
-        [${underglowFlowAttribute}="left"] { --mk-rgb-flow-x: var(--mk-rgb-underglow-flow-position); }
-        [${underglowFlowAttribute}="right"] { --mk-rgb-flow-x: calc(100% - var(--mk-rgb-underglow-flow-position)); }
-        [${underglowFlowAttribute}]::before,
-        [${underglowFlowAttribute}]::after {
-            inset-inline: -8px;
-            border-radius: 999px;
-            background: linear-gradient(90deg, #90e8ff, #a694ff 27%, #ff98db 52%, #ffcf9c 76%, #98ffdb);
-            mask-image: radial-gradient(ellipse 46% 60% at var(--mk-rgb-flow-x) 50%,
-                black 28%, rgb(0 0 0 / .82) 47%, transparent 100%);
-        }
-        [${underglowFlowAttribute}]::before {
-            inset-block: auto -10px;
-            height: 18px;
-            filter: blur(4px);
-            opacity: .85;
-        }
-        [${underglowFlowAttribute}]::after {
-            inset-block-end: -6px;
-            height: 5px;
-            filter: blur(1px);
-            opacity: .95;
-        }
-        ${board} > :nth-last-child(1 of [role="row"]) [${underglowFlowAttribute}]::before {
-            inset-block: auto -8px;
+        .${underglowBloomClass} {
+            position: absolute;
+            inset: auto -5px -10px;
+            height: 26px;
+            opacity: 0;
+            transform-origin: 50% 65%;
+            background:
+                radial-gradient(ellipse 45% 34% at 50% 65%, rgb(250 196 255 / .87), transparent),
+                radial-gradient(ellipse 29% 43% at 26% 60%, rgb(124 211 255 / .69), transparent),
+                radial-gradient(ellipse 29% 43% at 74% 60%, rgb(252 197 151 / .65), transparent),
+                radial-gradient(ellipse 49% 49% at 50% 54%, rgb(164 131 249 / .51), transparent);
         }
         [${effectAttribute}="Spark"] {
             inset: 0;
@@ -287,31 +277,44 @@
             border-bottom: 3px solid #b8f1d3;
             box-shadow: inset 0 -4px 5px #99eab466, 0 2px 4px #244d3b88;
         }
-        [${effectAttribute}="Edge Wave"]:not([${waveEdgeAttribute}])::before {
+        [${effectAttribute}="Edge Wave"] {
+            --mk-wave-overhang: 8px;
+            inset: 0;
+            opacity: 0;
+        }
+        [${effectAttribute}="Edge Wave"]::before {
             content: "";
             position: absolute;
-            inset: -1px;
-            padding: 2px;
-            border-radius: inherit;
-            background: conic-gradient(from var(--mk-key-wave-angle), transparent 5deg 190deg,
-                rgb(230 237 248 / .13) 205deg, rgb(255 255 255 / .78) 260deg,
-                #fff 305deg, rgb(218 230 248 / .68) 332deg, transparent 353deg);
-            mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
-            mask-composite: exclude;
-        }
-        [${effectAttribute}="Edge Wave"]:not([${waveEdgeAttribute}]) {
-            box-shadow: inset 0 0 6px rgb(240 244 255 / .42), 0 0 5px rgb(225 234 250 / .35);
+            inset: calc(0px - var(--mk-wave-overhang));
+            background: radial-gradient(ellipse closest-side,
+                rgb(236 245 255 / .53), rgb(222 236 255 / .37) 35%,
+                rgb(187 211 244 / .16) 72%, transparent 100%);
         }
         [${waveEdgeAttribute}] {
-            inset: 2px;
-            transform-origin: var(--mk-wave-from);
-            background: radial-gradient(ellipse at var(--mk-wave-from), rgb(249 250 255 / .82),
-                rgb(230 237 248 / .25) 40%, transparent 73%);
+            --mk-wave-padded-axis: calc(var(--mk-wave-axis) + var(--mk-wave-overhang));
+            transform-origin: var(--mk-wave-ingress);
         }
-        [${waveEdgeAttribute}="left"] { --mk-wave-from: 0% 50%; }
-        [${waveEdgeAttribute}="right"] { --mk-wave-from: 100% 50%; }
-        [${waveEdgeAttribute}="top"] { --mk-wave-from: 50% 0%; }
-        [${waveEdgeAttribute}="bottom"] { --mk-wave-from: 50% 100%; }
+        [${waveEdgeAttribute}]::before {
+            background: radial-gradient(ellipse closest-side at var(--mk-wave-hotspot),
+                rgb(235 246 255 / .68), rgb(215 232 254 / .40) 37%,
+                rgb(177 207 247 / .13) 70%, transparent 100%);
+        }
+        [${waveEdgeAttribute}="left"] {
+            --mk-wave-ingress: 0% var(--mk-wave-axis, 50%);
+            --mk-wave-hotspot: 28% var(--mk-wave-padded-axis, 50%);
+        }
+        [${waveEdgeAttribute}="right"] {
+            --mk-wave-ingress: 100% var(--mk-wave-axis, 50%);
+            --mk-wave-hotspot: 72% var(--mk-wave-padded-axis, 50%);
+        }
+        [${waveEdgeAttribute}="top"] {
+            --mk-wave-ingress: var(--mk-wave-axis, 50%) 0%;
+            --mk-wave-hotspot: var(--mk-wave-padded-axis, 50%) 28%;
+        }
+        [${waveEdgeAttribute}="bottom"] {
+            --mk-wave-ingress: var(--mk-wave-axis, 50%) 100%;
+            --mk-wave-hotspot: var(--mk-wave-padded-axis, 50%) 72%;
+        }
         ${board}[${splitAttribute}] {
             --background-color: transparent !important;
             --mk-custom-pressed-well: transparent !important;
@@ -579,6 +582,9 @@
     }
 
     function clearKeyEffects() {
+        cancelAnimationFrame(keyEffectFrame);
+        keyEffectFrame = 0;
+        pendingKeyEffects.clear();
         for (const hit of activeKeyEffects.keys()) stopKeyEffect(hit);
         trackWaveKeyboard(undefined);
     }
@@ -588,6 +594,34 @@
         if (!effect) return;
         effect.clean();
         effect.animation.cancel();
+    }
+
+    function measureWaveLayer(hit, face, edge, origin) {
+        if (!face || !hit.offsetWidth || !hit.offsetHeight) return;
+        const host = hit.getBoundingClientRect();
+        if (!host.width || !host.height || !face.width || !face.height) return;
+
+        // Position against the visible cap while keeping the glow outside its overflow clip.
+        const scaleX = host.width / hit.offsetWidth;
+        const scaleY = host.height / hit.offsetHeight;
+        const style = {
+            inset: "auto",
+            left: `${(face.left - host.left) / scaleX - hit.clientLeft}px`,
+            top: `${(face.top - host.top) / scaleY - hit.clientTop}px`,
+            width: `${face.width / scaleX}px`,
+            height: `${face.height / scaleY}px`,
+        };
+        if (!edge || !origin) return { style };
+
+        // The facing glow follows the common edge even when two rows are staggered.
+        const vertical = edge === "top" || edge === "bottom";
+        const start = vertical ? face.left : face.top;
+        const extent = vertical ? face.width : face.height;
+        const overlapStart = Math.max(start, vertical ? origin.left : origin.top);
+        const overlapEnd = Math.min(start + extent, vertical ? origin.right : origin.bottom);
+        const position = (overlapStart + overlapEnd) / 2 - start;
+        const offset = Math.min(extent * .8, Math.max(extent * .2, position));
+        return { style, axis: `${offset / (vertical ? scaleX : scaleY)}px` };
     }
 
     function invalidateWaveRects() {
@@ -631,49 +665,67 @@
             && first.width === second.width && first.height === second.height;
     }
 
-    function waveNeighbors(hit, keyboard, alongRow) {
+    function waveRowNeighbors(hit, rect, reach, measure) {
         const cell = hit.parentElement;
-        const row = cell.parentElement;
-        if (!row?.matches('[role="row"]')) return [];
-        if (!alongRow) {
-            trackWaveKeyboard(keyboard);
-            waveLayoutChanged(waveStructure.takeRecords());
-        }
-        // Keep the keyboard and pressed key fresh so a layout or position change
-        // cannot mix old viewport coordinates with new ones.
-        const rect = hit.getBoundingClientRect();
-        if (!rect.width || !rect.height) return [];
-        if (!alongRow) {
-            const keyboardRect = keyboard.getBoundingClientRect();
-            const previous = waveRects.get(hit);
-            const now = performance.now();
-            if (now >= waveRectsUntil || !sameWaveRect(waveKeyboardRect, keyboardRect)
-                || previous && !sameWaveRect(previous, rect)) {
-                invalidateWaveRects();
-                waveRectsUntil = now + waveRectLifetime;
-            }
-            waveKeyboardRect = keyboardRect;
-            waveRects.set(hit, rect);
-        }
-
         const neighbors = [];
         const maxGap = Math.max(12, rect.height * .52);
-        const reach = alongRow ? 2 : 1;
         for (const siblingKey of ["previousElementSibling", "nextElementSibling"]) {
             let sibling = cell[siblingKey];
             let from = rect;
             for (let distance = 0; sibling && distance < reach; distance++, sibling = sibling[siblingKey]) {
                 const candidate = sibling.querySelector(`:scope > ${keyHitSelector}`);
                 if (!candidate) break;
-                // Read the row fresh for Underglow. At most four neighbors are measured.
-                const box = alongRow ? candidate.getBoundingClientRect() : waveRect(candidate);
+                const box = measure(candidate);
                 const gap = Math.max(from.left - box.right, box.left - from.right);
                 if (!box.width || !box.height || gap > maxGap) break;
-                neighbors.push([candidate, box.left < from.left ? "right" : "left", distance]);
+                neighbors.push([candidate, box.left < from.left ? "right" : "left", box]);
                 from = box;
             }
         }
-        if (alongRow) return neighbors;
+        return neighbors;
+    }
+
+    function measureUnderglow(hit) {
+        const rect = hit.getBoundingClientRect();
+        if (!rect.width || !rect.height || !hit.offsetWidth) return;
+        const scale = rect.width / hit.offsetWidth;
+        let { left, right } = rect;
+        if (hit.parentElement.parentElement?.matches('[role="row"]')) {
+            const neighbors = waveRowNeighbors(hit, rect, 2, key => key.getBoundingClientRect());
+            for (const [, , box] of neighbors) {
+                left = Math.min(left, box.left);
+                right = Math.max(right, box.right);
+            }
+        }
+        const width = (right - left) / scale;
+        const origin = (rect.left + rect.width / 2 - left) / scale;
+        // The layer begins 4px inside the pressed key. Map the whole run into its local coordinates.
+        return { left: (left - rect.left) / scale - hit.clientLeft - 4, width, origin,
+            travel: Math.max(origin, width - origin) + 8 };
+    }
+
+    function waveNeighbors(hit, keyboard) {
+        const row = hit.parentElement.parentElement;
+        if (!row?.matches('[role="row"]')) return [];
+        trackWaveKeyboard(keyboard);
+        waveLayoutChanged(waveStructure.takeRecords());
+        // Keep the keyboard and pressed key fresh so a layout or position change
+        // cannot mix old viewport coordinates with new ones.
+        const rect = hit.getBoundingClientRect();
+        if (!rect.width || !rect.height) return [];
+        const keyboardRect = keyboard.getBoundingClientRect();
+        const previous = waveRects.get(hit);
+        const now = performance.now();
+        if (now >= waveRectsUntil || !sameWaveRect(waveKeyboardRect, keyboardRect)
+            || previous && !sameWaveRect(previous, rect)) {
+            invalidateWaveRects();
+            waveRectsUntil = now + waveRectLifetime;
+        }
+        waveKeyboardRect = keyboardRect;
+        waveRects.set(hit, rect);
+
+        const neighbors = waveRowNeighbors(hit, rect, 1, waveRect);
+        const maxGap = Math.max(12, rect.height * .52);
         for (const [adjacent, edge] of [[row.previousElementSibling, "bottom"], [row.nextElementSibling, "top"]]) {
             if (!adjacent?.matches('[role="row"]')) continue;
             let closest;
@@ -695,6 +747,69 @@
         return neighbors;
     }
 
+    function playUnderglowParts(layer, track, animations) {
+        const rail = document.createElement("span");
+        rail.className = underglowRailClass;
+        layer.append(rail);
+        if (!track) {
+            const pulse = document.createElement("span");
+            pulse.setAttribute(underglowPulseAttribute, "static");
+            rail.append(pulse);
+            return;
+        }
+        Object.assign(rail.style, { left: `${track.left}px`, right: "auto", width: `${track.width}px` });
+
+        const bloom = document.createElement("span");
+        bloom.className = underglowBloomClass;
+        layer.append(bloom);
+        animations.push(bloom.animate([
+            { opacity: 1, transform: "scale(.9)" },
+            { opacity: 1, transform: "scale(1)", offset: .625 },
+            { opacity: 0, transform: "scale(1.12)" },
+        ], { duration: underglowDuration * .44, fill: "backwards" }));
+
+        for (const direction of ["left", "right"]) {
+            const pulse = document.createElement("span");
+            pulse.setAttribute(underglowPulseAttribute, direction);
+            rail.append(pulse);
+            const sign = direction === "left" ? -1 : 1;
+            const frames = underglowSamples.map(({ offset, radius, opacity, distance }) => {
+                const center = track.origin + sign * track.travel * distance;
+                const toEdge = direction === "left" ? center : track.width - center;
+                return {
+                    offset,
+                    transform: `translateX(${center - underglowRadius}px) scaleX(${radius / underglowRadius})`,
+                    opacity: opacity * Math.min(1, Math.max(0, (toEdge + radius * .5) / radius)),
+                };
+            });
+            animations.push(pulse.animate(frames, { duration: underglowDuration, fill: "backwards" }));
+        }
+    }
+
+    function queueKeyEffect(component, target) {
+        if (typingSettings.key_press_effect === "Standard") return;
+        const hit = target?.closest?.(hitSelector);
+        if (!hit) return;
+        pendingKeyEffects.delete(hit);
+        pendingKeyEffects.set(hit, component);
+        if (pendingKeyEffects.size > maxVisualPressesPerFrame) {
+            pendingKeyEffects.delete(pendingKeyEffects.keys().next().value);
+        }
+        if (!keyEffectFrame) keyEffectFrame = requestAnimationFrame(() => {
+            keyEffectFrame = 0;
+            const pending = [...pendingKeyEffects];
+            pendingKeyEffects.clear();
+            for (const [key, owner] of pending) {
+                if (!key.isConnected) continue;
+                try {
+                    playKeyEffect(owner, key);
+                } catch {
+                    // Visual effects must not interfere with native input.
+                }
+            }
+        });
+    }
+
     function playKeyEffect(component, target) {
         const name = typingSettings.key_press_effect;
         if (name === "Standard") return;
@@ -703,17 +818,40 @@
         const cap = hit.querySelector(effectCapSelector);
         if (!cap) return;
         const reduced = reduceMotion.matches && !typingSettings.full_key_press_motion;
-        const alongRow = name === "RGB Underglow";
-        const neighbors = !reduced && (alongRow || name === "Edge Wave")
-            ? waveNeighbors(hit, component.m_keyboardDiv, alongRow) : [];
-        showKeyEffect(hit, cap, name, reduced);
-        for (const [neighbor, edge, distance] of neighbors) showKeyEffect(neighbor, null, name, reduced, edge, distance);
+        if (name === "RGB Underglow") {
+            const track = !reduced && measureUnderglow(hit);
+            const side = track && Math.random() < .5 ? "top" : "bottom";
+            showKeyEffect(hit, cap, name, !track, { track, side });
+            return;
+        }
+        if (name !== "Edge Wave") {
+            showKeyEffect(hit, cap, name, reduced);
+            return;
+        }
+        const neighbors = reduced ? [] : waveNeighbors(hit, component.m_keyboardDiv);
+        const origin = cap.getBoundingClientRect();
+        const appearance = measureWaveLayer(hit, origin);
+        const echoes = neighbors.filter(([neighbor]) => {
+            const current = activeKeyEffects.get(neighbor);
+            return !current || current.edge;
+        }).map(([neighbor, edge]) => {
+            const face = neighbor.querySelector(effectCapSelector)?.getBoundingClientRect();
+            return [neighbor, edge, measureWaveLayer(neighbor, face, edge, origin)];
+        });
+        showKeyEffect(hit, cap, name, reduced, { appearance });
+        for (const [neighbor, edge, echo] of echoes) {
+            showKeyEffect(neighbor, null, name, reduced, { edge, appearance: echo });
+        }
     }
 
-    function showKeyEffect(hit, cap, name, reduced, edge, distance = 0) {
+    function showKeyEffect(hit, cap, name, reduced, { edge, track, side, appearance } = {}) {
         const current = activeKeyEffects.get(hit);
         if (edge && current && !current.edge) return;
         stopKeyEffect(hit);
+        if (track) {
+            const sweeps = [...activeKeyEffects].filter(([, effect]) => effect.track);
+            if (sweeps.length >= maxUnderglowTracks) stopKeyEffect(sweeps[0][0]);
+        }
         if (activeKeyEffects.size >= 10) {
             let echo;
             for (const [key, effect] of activeKeyEffects) {
@@ -733,37 +871,46 @@
             });
         }
         const layer = legend || (name === "Spring" && !reduced) ? null : document.createElement("span");
-        const flow = edge && name === "RGB Underglow";
         if (layer) {
             layer.setAttribute(effectAttribute, name);
-            if (edge) layer.setAttribute(flow ? underglowFlowAttribute : waveEdgeAttribute, edge);
+            if (side) layer.setAttribute(underglowSideAttribute, side);
+            if (appearance) {
+                Object.assign(layer.style, appearance.style);
+                if (appearance.axis) layer.style.setProperty("--mk-wave-axis", appearance.axis);
+            }
+            if (edge) layer.setAttribute(waveEdgeAttribute, edge);
             layer.setAttribute("aria-hidden", "true");
             hit.append(layer);
         }
-        let effect = flow ? underglowFlow : edge ? waveEcho : keyEffects[name];
+        let effect = edge ? waveEcho : keyEffects[name];
         if (legend) effect = flashLegend;
         else if (reduced) effect = { frames: [{ opacity: .86 }, { opacity: .77, offset: .42 }, { opacity: 0 }], duration: 230 };
-        const { frames, duration, easing = "ease-out" } = effect;
-        const delay = flow ? 55 + distance * 150 : effect.delay ?? 0;
+        const { frames, duration, easing = "ease-out", delay = 0 } = effect;
         hit.setAttribute(effectHostAttribute, name);
         legend?.setAttribute(flashLegendAttribute, "");
+        const parts = [];
+        let animation;
         try {
-            const animation = (legend ?? layer ?? cap).animate(frames, { duration, delay, easing, fill: "backwards" });
+            animation = (legend ?? layer ?? cap).animate(frames, { duration, delay, easing, fill: "backwards" });
+            if (name === "RGB Underglow") playUnderglowParts(layer, track, parts);
             const deadline = window.setTimeout(() => {
                 if (activeKeyEffects.get(hit)?.animation === animation) stopKeyEffect(hit);
             }, delay + duration + 60);
             const clean = () => {
                 clearTimeout(deadline);
                 layer?.remove();
+                for (const part of parts) part.cancel();
                 if (activeKeyEffects.get(hit)?.animation === animation) {
                     activeKeyEffects.delete(hit);
                     hit.removeAttribute(effectHostAttribute);
                     legend?.removeAttribute(flashLegendAttribute);
                 }
             };
-            activeKeyEffects.set(hit, { animation, clean, edge });
+            activeKeyEffects.set(hit, { animation, clean, edge, track: !!track });
             void animation.finished.then(clean, clean);
         } catch {
+            animation?.cancel();
+            for (const part of parts) part.cancel();
             layer?.remove();
             hit.removeAttribute(effectHostAttribute);
             legend?.removeAttribute(flashLegendAttribute);
@@ -1050,7 +1197,7 @@
         typed = before + after;
         selectionAnchor = null;
         previewCaret = after ? before.length : null;
-        showPreview();
+        queuePreviewUpdate();
     }
 
     function trackKey(manager, key, shift) {
@@ -1617,7 +1764,7 @@
             };
             const pressLayer = function(target, ...args) {
                 try {
-                    playKeyEffect(this, target);
+                    queueKeyEffect(this, target);
                 } catch {
                     // A visual effect must never interrupt Steam's input handler.
                 }
@@ -1713,9 +1860,12 @@
                 const keyboard = this.m_keyboardDiv;
                 if (keyboard?.matches(board)) {
                     keyboardComponent = this;
+                    trackKeyFocus(keyboard);
                     applySplitGeometry(keyboard, layer?.splitRows);
                     syncKeyIcons(keyboard, !!layer?.splitRows);
                     showControls(keyboard);
+                } else if (keyboardComponent === this) {
+                    trackKeyFocus(undefined);
                 }
                 if (keyboard && layer?.rendered && keyboard.matches(board)) {
                     if (keyboard.getAttribute(layoutAttribute) !== layer.rendered) {
@@ -1735,7 +1885,10 @@
             const unmountLayer = function(...args) {
                 this.m_keyboardDiv?.removeAttribute(layoutAttribute);
                 if (bandKeyboard === this.m_keyboardDiv) trackSpaceBands(undefined);
-                if (keyboardComponent === this) keyboardComponent = undefined;
+                if (keyboardComponent === this) {
+                    keyboardComponent = undefined;
+                    trackKeyFocus(undefined);
+                }
                 clearKeyEffects();
                 removeControls();
                 stateFor.delete(this);
@@ -1751,6 +1904,7 @@
             prototype.componentWillUnmount = unmountLayer;
             patch = { prototype, render, type, press, updateTouch, update, unmount,
                 renderLayer, typeLayer, pressLayer, updateTouchLayer, updateLayer, unmountLayer };
+            trackKeyFocus(root);
             watchManager(component);
             showControls();
             observer.disconnect();
@@ -1763,16 +1917,25 @@
     // "some key has focus" in an attribute so the stylesheet does not need a
     // keyboard-wide :has(), which Steam re-evaluates for every key on each press.
     const focusAttribute = "data-mk-key-focus";
+    let focusKeyboard;
     const focusObserver = new MutationObserver(records => {
-        for (const record of records) {
-            if (!record.target.hasAttribute?.("data-key-row")) continue;
-            const keyboard = record.target.closest('[role="grid"].DefaultTheme');
-            keyboard?.toggleAttribute(focusAttribute, !!keyboard.querySelector("[data-key-row].gpfocus"));
-            // The keyboard is on screen: make sure the preview button is too.
-            if (!document.getElementById(controlsId)) showControls();
-            return;
-        }
+        const keyboard = focusKeyboard;
+        if (!keyboard || !records.some(record => record.target.hasAttribute?.("data-key-row"))) return;
+        keyboard.toggleAttribute(focusAttribute, !!keyboard.querySelector("[data-key-row].gpfocus"));
+        if (!document.getElementById(controlsId)) showControls(keyboard);
     });
+
+    function trackKeyFocus(keyboard) {
+        if (focusKeyboard === keyboard) return;
+        focusObserver.disconnect();
+        focusKeyboard?.removeAttribute(focusAttribute);
+        focusKeyboard = keyboard;
+        if (keyboard) {
+            keyboard.toggleAttribute(focusAttribute, !!keyboard.querySelector("[data-key-row].gpfocus"));
+            focusObserver.observe(keyboard, { attributes: true, attributeFilter: ["class"], subtree: true });
+        }
+    }
+
     const observer = new MutationObserver(attach);
     globalThis[hook] = {
         mode,
@@ -1782,12 +1945,11 @@
         refreshSpaceBands,
         restore() {
             observer.disconnect();
-            focusObserver.disconnect();
+            trackKeyFocus(undefined);
             spaceTouchListeners.abort();
             clearSpaceGesture();
             clearKeyEffects();
             trackSpaceBands(undefined);
-            document.querySelectorAll(`[${focusAttribute}]`).forEach(node => node.removeAttribute(focusAttribute));
             document.querySelectorAll(`[${layoutAttribute}]`).forEach(node => node.removeAttribute(layoutAttribute));
             removePreview();
             removeControls();
@@ -1825,7 +1987,6 @@
         },
     };
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    focusObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class"], subtree: true });
     reduceMotion.addEventListener("change", clearKeyEffects, { signal: spaceTouchListeners.signal });
     document.addEventListener("pointerdown", resetOnOutsidePointer, true);
     const spaceTouchOptions = { capture: true, passive: false, signal: spaceTouchListeners.signal };
