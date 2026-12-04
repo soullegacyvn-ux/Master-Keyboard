@@ -189,18 +189,27 @@ LAYOUT_QUERY = re.compile(
     r':has\(\s*(?:\[data-key="Masterkeyboard(Fn|ABC)"\]|'
     r':is\(\[data-key="MasterkeyboardFn"\],\s*\[data-key="MasterkeyboardABC"\]\))\s*\)'
 )
+CAP_STATE_QUERY = re.compile(r":has\(\s*>\s*\.([\w-]+):is\(([^()]*)\)\s*\)")
+GLYPH_QUERY = re.compile(r':has\(\s*>\s*img(\[src\$="/[\w.-]+"\]|:is\([^()]+\))\s*\)')
+GLYPH_NAMES = re.compile(r'\[src\$="/([\w.-]+)"\]')
+CAP_STYLE_CLASSES = (
+    "virtualkeyboard_Touched_3UFQq", "virtualkeyboard_ToggleOn_3Qrs-", "virtualkeyboard_ToggleOneShot_2Vf7I",
+)
+KEY_LEGEND_CLASSES = (
+    "virtualkeyboard_ShiftedLabel_3FZuk", "virtualkeyboard_InactiveLabel_1lPIY",
+    "virtualkeyboard_AltGrLabel_21WhT", "virtualkeyboard_ShiftActive_3fZNQ",
+)
 CONTAINER_UNIT = re.compile(r"(?<![\w.+/=])(\d*\.?\d+)cqi\b")
 
 
-def optimize_live_css(css):
-    """Remove the two constructs that made Steam restyle every key on each press.
+def optimize_live_css(css, aliases):
+    """Use local key state and viewport units in Steam's live keyboard CSS.
 
     Measured on a handheld with the Wukong theme, moving focus to another key
     cost about 28 ms of style work instead of 2 ms:
 
-    * "keyboard:not(:has(key.gpfocus))" is re-evaluated for the whole keyboard
-      whenever any key gains or loses focus. reference-layout.js mirrors that
-      state in the data-mk-key-focus attribute on the keyboard instead.
+    * The layout hook mirrors keyboard focus and the pressed cap state, so
+      live style matching does not have to scan descendants for those states.
     * A size container on the keyboard makes layout re-resolve every key's
       style. Steam's keyboard spans the window, so the container's inline size
       is the viewport width minus the keyboard's 4px of side padding.
@@ -211,6 +220,46 @@ def optimize_live_css(css):
         "ABC": '[data-mk-layout="fn"]',
         None: "[data-mk-layout]",
     }[match[1]], css)
+    cap = aliases["virtualkeyboard_KeyboardKey_2KhPX"]
+    pressed = {"." + aliases[name] for name in CAP_STYLE_CLASSES}
+    toggled = pressed - {"." + aliases[CAP_STYLE_CLASSES[0]]}
+
+    def cap_state(match):
+        if match[1] == cap:
+            states = {name.strip() for name in match[2].split(",")}
+            # The second attribute preserves the original specificity.
+            if states == pressed:
+                return "[data-mk-cap-pressed][data-key-row]"
+            if states == toggled:
+                return "[data-mk-cap-toggled][data-key-row]"
+        return match[0]
+
+    css = CAP_STATE_QUERY.sub(cap_state, css)
+    touch = aliases[CAP_STYLE_CLASSES[0]]
+    css = re.sub(rf":has\(\s*>\s*\.{re.escape(cap)}\.{re.escape(touch)}\s*\)",
+                 "[data-mk-cap-touched][data-key-row]", css)
+
+    def glyph_state(match):
+        names = GLYPH_NAMES.findall(match[1])
+        choices = ", ".join(f'[data-mk-key-glyph~="{name}"]' for name in names)
+        return f":is(:where({choices}), img[src]:not(*))" if choices else match[0]
+
+    css = GLYPH_QUERY.sub(glyph_state, css)
+    shifted, inactive, altgr, shift_active = (re.escape(aliases[name]) for name in KEY_LEGEND_CLASSES)
+    container = re.escape(aliases["virtualkeyboardcontainer_VirtualKeyboardContainer"])
+    relations = (
+        (rf":has\(\s*>\s*span:not\(\.{altgr}\):is\(\s*\.{shifted},\s*\.{inactive}\s*\)\s*\)",
+         ":is(:where([data-mk-dual-legend]), span[class][class]:not(*))"),
+        (rf":has\(\s*>\s*\.{shifted}\.{shift_active}\s*\)",
+         "[data-mk-shift-legend][data-mk-shift-legend]"),
+        (r":has\(\s*svg,\s*img\s*\)", ":is(:where([data-mk-legend-art]), img:not(*))"),
+        (r":has\(\s*>\s*span\s*>\s*svg\s*\)", ":is(:where([data-mk-cap-svg]), span > svg:not(*))"),
+        (r":has\(\s*>\s*svg\s*\)", ":is(:where([data-mk-direct-svg]), svg:not(*))"),
+        (rf":has\(\s*>\s*\.DefaultTheme\.{container}\s*\)",
+         "[data-mk-keyboard-backing][data-mk-keyboard-backing]"),
+    )
+    for pattern, marker in relations:
+        css = re.sub(pattern, marker, css)
     css = re.sub(r"container-type:\s*inline-size;", "", css)
     css = re.sub(r"container:\s*[\w-]+\s*/\s*inline-size;", "", css)
     css = re.sub(r"@container\s+[\w-]+\s*\(max-width:\s*(\d+)px\)",
@@ -682,7 +731,7 @@ class Theme:
     def stylesheet(self, settings):
         if not settings["enabled"]:
             return "", ""
-        css = optimize_live_css(self.render_css(settings))
+        css = optimize_live_css(self.render_css(settings), self.aliases)
         return css, hashlib.sha256(css.encode()).hexdigest()
 
     def preview(self, settings, show_focus=True):
@@ -695,11 +744,11 @@ class Theme:
         )
 
 
-async def evaluate(socket, request_id, expression):
+async def evaluate(socket, request_id, expression, *, await_promise=False):
     await socket.send_json({
         "id": request_id,
         "method": "Runtime.evaluate",
-        "params": {"expression": expression, "returnByValue": True},
+        "params": {"expression": expression, "returnByValue": True, "awaitPromise": await_promise},
     })
     async with asyncio.timeout(2):
         async for message in socket:
@@ -751,6 +800,39 @@ TYPING_TOUCH_SETUP = r"""(enabled => {
 })"""
 
 
+THEME_IMAGE_URLS = r"""(async styles => {
+    // Large raster values in inherited CSS variables are repeatedly parsed by Steam's renderer.
+    const urls = new Map();
+    const raster = /url\(\s*(["']?)(data:(image\/(?:png|jpeg|webp|gif|avif));base64,([a-z\d+/=]{4096,}))\1\s*\)/gi;
+    const compact = styles.replace(raster, (original, quote, data, mime, encoded) => {
+        if (!urls.has(data)) {
+            try {
+                const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+                urls.set(data, URL.createObjectURL(new Blob([bytes], { type: mime })));
+            } catch {
+                return original;
+            }
+        }
+        return `url("${urls.get(data)}")`;
+    });
+    const assets = [...urls.values()];
+    if (!assets.length) return [styles, []];
+
+    // Keep the embedded assets if Steam's page does not permit local object URLs.
+    const probe = new Image();
+    probe.src = assets[0];
+    let timer;
+    const supported = await Promise.race([
+        probe.decode().then(() => true, () => false),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), 500); }),
+    ]);
+    clearTimeout(timer);
+    if (supported) return [compact, assets];
+    for (const asset of assets) URL.revokeObjectURL(asset);
+    return [styles, []];
+})"""
+
+
 async def style_page(client, url, css, revision, typing_sound, reference_script, reference_revision, typing_shortcuts):
     style_id = json.dumps(STYLE_ID)
     version = json.dumps(revision)
@@ -781,24 +863,30 @@ async def style_page(client, url, css, revision, typing_sound, reference_script,
         elif not typing_ready:
             reference_update = f'globalThis[Symbol.for("masterkeyboard.referenceLayout")]?.setTypingSettings({shortcuts});'
         contents = json.dumps(None if style_ready else css)
-        await evaluate(socket, 2, f"""(() => {{
+        await evaluate(socket, 2, f"""(async () => {{
             {TYPING_TOUCH_SETUP}({touch});
             {reference_update}
             const styles = {contents};
             if (styles === null) return;
             const existing = document.getElementById({style_id});
+            const assetsKey = Symbol.for("masterkeyboard.themeImageUrls");
+            const previousAssets = existing?.[assetsKey] ?? [];
             if (!{version}) {{
                 existing?.remove();
+                for (const asset of previousAssets) URL.revokeObjectURL(asset);
                 return;
             }}
             if (!document.head || existing?.dataset.revision === {version}) return;
+            const [contents, assets] = await {THEME_IMAGE_URLS}(styles);
             const style = existing || document.createElement("style");
             style.id = {style_id};
-            style.textContent = styles;
+            style.textContent = contents;
+            style[assetsKey] = assets;
             style.dataset.revision = {version};
             if (!style.isConnected) document.head.appendChild(style);
+            for (const asset of previousAssets) URL.revokeObjectURL(asset);
             globalThis[Symbol.for("masterkeyboard.referenceLayout")]?.refreshSpaceBands?.();
-        }})()""")
+        }})()""", await_promise=True)
 
 
 TYPING_SOUND_SETUP = r"""(preset => {
@@ -1028,14 +1116,16 @@ class Plugin:
         if self.settings["enabled"] and not self.acquire_renderer():
             self.settings["enabled"] = False
         cap_class = self.theme.aliases["virtualkeyboard_KeyboardKey_2KhPX"]
-        legend_hints = [self.theme.aliases[name] for name in (
-            "virtualkeyboard_ShiftedLabel_3FZuk", "virtualkeyboard_InactiveLabel_1lPIY", "virtualkeyboard_AltGrLabel_21WhT",
-        )]
+        legend_classes = [self.theme.aliases[name] for name in KEY_LEGEND_CLASSES]
+        container_class = self.theme.aliases["virtualkeyboardcontainer_VirtualKeyboardContainer"]
         self.reference_script = (
             (assets / "reference-layout.js").read_text(encoding="utf-8")
             .replace('"__MK_BACKEND_NAME__"', json.dumps(PLUGIN_NAME))
             .replace('"__MK_KEY_CAP_CLASS__"', json.dumps(cap_class))
-            .replace('["__MK_EFFECT_LEGEND_HINTS__"]', json.dumps(legend_hints))
+            .replace('["__MK_CAP_STYLE_CLASSES__"]', json.dumps([self.theme.aliases[name] for name in CAP_STYLE_CLASSES]))
+            .replace('["__MK_EFFECT_LEGEND_HINTS__"]', json.dumps(legend_classes[:3]))
+            .replace('"__MK_SHIFT_ACTIVE_CLASS__"', json.dumps(legend_classes[3]))
+            .replace('"__MK_KEYBOARD_CONTAINER_CLASS__"', json.dumps(container_class))
         )
         self.reference_revision = hashlib.sha256(self.reference_script.encode()).hexdigest()
         self.desired = self.theme.stylesheet(self.live_settings())

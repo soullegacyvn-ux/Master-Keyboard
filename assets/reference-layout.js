@@ -72,32 +72,35 @@
     const capSelector = ":first-child";
     const keyHitSelector = "[data-key][data-key-row]";
     const hitSelector = `[role="gridcell"] > ${keyHitSelector}`;
-    const effectCapSelector = `:scope > .${CSS.escape("__MK_KEY_CAP_CLASS__")}`;
-    const legendHints = ["__MK_EFFECT_LEGEND_HINTS__"].map(name => `.${CSS.escape(name)}`).join(", ");
+    const keyCapSelector = `.${CSS.escape("__MK_KEY_CAP_CLASS__")}`;
+    const effectCapSelector = `:scope > ${keyCapSelector}`;
+    const [capTouchClass, capToggleClass, capOneShotClass] = ["__MK_CAP_STYLE_CLASSES__"];
+    const legendClasses = ["__MK_EFFECT_LEGEND_HINTS__"];
+    const [shiftedLegend, inactiveLegend, altGrLegend] = legendClasses;
+    const shiftActiveClass = "__MK_SHIFT_ACTIVE_CLASS__";
+    const keyboardContainer = `.DefaultTheme.${CSS.escape("__MK_KEYBOARD_CONTAINER_CLASS__")}`;
+    const legendHints = legendClasses.map(name => `.${CSS.escape(name)}`).join(", ");
     const effectLegendSelector = `:scope > span:not(${legendHints}):not(:has(svg, img))`;
     const effectAttribute = "data-mk-key-effect";
     const effectHostAttribute = "data-mk-key-effect-host";
     const flashLegendAttribute = "data-mk-key-flash-legend";
     const waveEdgeAttribute = "data-mk-key-wave-edge";
     const underglowSideAttribute = "data-mk-rgb-underglow-side";
+    const underglowOverlayClass = "mk-rgb-underglow-overlay";
     const underglowRailClass = "mk-rgb-underglow-rail";
     const underglowPulseAttribute = "data-mk-rgb-underglow-pulse";
     const underglowBloomClass = "mk-rgb-underglow-bloom";
     const underglowRadius = 32;
     const underglowDuration = 380;
-    const maxUnderglowTracks = 3;
+    const maxUnderglowTracks = 2;
     // Position and taper are sampled together so Chromium can animate the painted pulse's transform.
     const underglowSamples = [
-        [0, 32, 0], [.275, 30, 0], [.36, 27.4, .515], [.44, 25, 1],
-        [.53, 22.75, 1], [.62, 20.5, 1], [.72, 18, 1], [.81, 15, 1], [.9, 12, 1], [1, 8, 1],
+        [0, 32, 0], [.275, 30, 0], [.36, 27.4, .505], [.44, 25, .96],
+        [.53, 22.75, .89], [.62, 20.5, .82], [.72, 18, .74], [.81, 15, .595], [.9, 12, .45], [1, 8, 0],
     ].map(([offset, radius, opacity]) => ({ offset, radius, opacity, distance: offset * (.12 + .88 * offset) }));
     const keyEffects = {
         "RGB Flash": { duration: 325, frames: [
             { opacity: .74 }, { opacity: .95, offset: .17 }, { opacity: .56, offset: .49 }, { opacity: 0 },
-        ] },
-        "RGB Underglow": { duration: underglowDuration, easing: "linear", frames: [
-            { opacity: .74 }, { opacity: 1, offset: .275 }, { opacity: .96, offset: .44 },
-            { opacity: .74, offset: .72 }, { opacity: .45, offset: .9 }, { opacity: 0 },
         ] },
         Spring: { duration: 295, easing: "linear", frames: [
             { translate: "0 3.5%", scale: ".94 .86", easing: "cubic-bezier(.2, .75, .28, 1)" },
@@ -132,7 +135,10 @@
         { opacity: .40, transform: "scale(1.09)", offset: .7 },
         { opacity: 0, transform: "scale(1.17)" },
     ] };
-    const effectName = value => Object.hasOwn(keyEffects, value) ? value : "Standard";
+    const effectName = value => value === "RGB Underglow" || Object.hasOwn(keyEffects, value) ? value : "Standard";
+    const reducedEffect = { frames: [{ opacity: .86 }, { opacity: .77, offset: .42 }, { opacity: 0 }], duration: 230 };
+    let underglowOverlay;
+    let underglowTracks = new WeakMap();
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const activeKeyEffects = new Map();
     const pendingKeyEffects = new Map();
@@ -171,9 +177,6 @@
             overflow: visible !important;
             z-index: 3;
         }
-        [${effectHostAttribute}="RGB Underglow"] {
-            isolation: isolate;
-        }
         [${effectAttribute}] {
             position: absolute;
             inset: 5px;
@@ -188,13 +191,25 @@
             border: 1px solid rgb(238 243 255 / .72);
             box-shadow: inset 3px 0 8px #f585c382, inset -3px 0 8px #7be9ff82, 0 0 5px #a89aff66;
         }
+        .${underglowOverlayClass} {
+            position: fixed;
+            inset: 0 auto auto 0;
+            width: 1px;
+            height: 1px;
+            margin: 0;
+            padding: 0;
+            border: 0;
+            z-index: 2147483645;
+            overflow: visible;
+            background: none;
+            pointer-events: none;
+            contain: layout style;
+        }
         [${effectAttribute}="RGB Underglow"] {
-            inset: 4px 4px 3px;
-            z-index: -1;
-            opacity: 0;
+            inset: 0 auto auto 0;
+            z-index: auto;
         }
         [${underglowSideAttribute}="top"] {
-            inset-block: 3px 4px;
             scale: 1 -1;
         }
         .${underglowRailClass} {
@@ -239,6 +254,7 @@
             position: absolute;
             inset: auto -5px -10px;
             height: 26px;
+            clip-path: inset(47% 0 0);
             opacity: 0;
             transform-origin: 50% 65%;
             background:
@@ -400,7 +416,9 @@
     let keyboardComponent;
     const controlsId = "masterkeyboard-keyboard-controls";
     let toolbarRoot;
-    const controlsResize = new ResizeObserver(() => showControls(toolbarRoot));
+    let toolbarRow;
+    let controlsFrame = 0;
+    const controlsResize = new ResizeObserver(queueControlsPosition);
 
     const bandColumns = ["c", "v", "b", "n"];
     const bandStops = [...Array.from({ length: 5 }, (_, index) => `--mk-space-band-${index}`),
@@ -586,6 +604,7 @@
         keyEffectFrame = 0;
         pendingKeyEffects.clear();
         for (const hit of activeKeyEffects.keys()) stopKeyEffect(hit);
+        clearUnderglowOverlay();
         trackWaveKeyboard(undefined);
     }
 
@@ -627,6 +646,7 @@
     function invalidateWaveRects() {
         waveKeyboardRect = undefined;
         waveRects = new WeakMap();
+        underglowTracks = new WeakMap();
         waveRectsUntil = 0;
     }
 
@@ -685,23 +705,35 @@
         return neighbors;
     }
 
-    function measureUnderglow(hit) {
-        const rect = hit.getBoundingClientRect();
-        if (!rect.width || !rect.height || !hit.offsetWidth) return;
-        const scale = rect.width / hit.offsetWidth;
+    function measureUnderglow(keyboard, hit, reduced) {
+        trackWaveKeyboard(keyboard);
+        waveLayoutChanged(waveStructure.takeRecords());
+        const now = performance.now();
+        if (now >= waveRectsUntil) {
+            const bounds = keyboard.getBoundingClientRect();
+            if (!sameWaveRect(waveKeyboardRect, bounds)) invalidateWaveRects();
+            waveKeyboardRect = bounds;
+            waveRectsUntil = now + waveRectLifetime;
+        }
+        const cached = underglowTracks.get(hit);
+        if (cached) return cached;
+
+        const rect = waveRect(hit);
+        if (rect.width <= 8 || rect.height <= 7) return;
         let { left, right } = rect;
-        if (hit.parentElement.parentElement?.matches('[role="row"]')) {
-            const neighbors = waveRowNeighbors(hit, rect, 2, key => key.getBoundingClientRect());
-            for (const [, , box] of neighbors) {
+        if (!reduced && hit.parentElement.parentElement?.matches('[role="row"]')) {
+            for (const [, , box] of waveRowNeighbors(hit, rect, 2, waveRect)) {
                 left = Math.min(left, box.left);
                 right = Math.max(right, box.right);
             }
         }
-        const width = (right - left) / scale;
-        const origin = (rect.left + rect.width / 2 - left) / scale;
-        // The layer begins 4px inside the pressed key. Map the whole run into its local coordinates.
-        return { left: (left - rect.left) / scale - hit.clientLeft - 4, width, origin,
-            travel: Math.max(origin, width - origin) + 8 };
+        const width = right - left;
+        const origin = rect.left + rect.width / 2 - left;
+        const x = rect.left + 4;
+        const track = { x, y: rect.top, keyWidth: rect.width - 8, keyHeight: rect.height - 7,
+            left: left - x, width, origin, travel: Math.max(origin, width - origin) + 8 };
+        underglowTracks.set(hit, track);
+        return track;
     }
 
     function waveNeighbors(hit, keyboard) {
@@ -747,43 +779,93 @@
         return neighbors;
     }
 
-    function playUnderglowParts(layer, track, animations) {
+    function clearUnderglowOverlay() {
+        if (!underglowOverlay) return;
+        for (const { animations } of underglowOverlay.slots) {
+            for (const animation of animations) animation.cancel();
+        }
+        underglowOverlay.root.remove();
+        underglowOverlay = undefined;
+    }
+
+    function createUnderglowSlot(root, reduced) {
+        const layer = document.createElement("span");
+        layer.setAttribute(effectAttribute, "RGB Underglow");
         const rail = document.createElement("span");
         rail.className = underglowRailClass;
         layer.append(rail);
-        if (!track) {
+        root.append(layer);
+        const animate = (element, frames, options) =>
+            new Animation(new KeyframeEffect(element, frames, options), document.timeline);
+        if (reduced) {
             const pulse = document.createElement("span");
             pulse.setAttribute(underglowPulseAttribute, "static");
             rail.append(pulse);
-            return;
+            layer.style.opacity = "0";
+            const fade = animate(layer, reducedEffect.frames, { duration: reducedEffect.duration, easing: "ease-out" });
+            return { layer, rail, animations: [fade] };
         }
-        Object.assign(rail.style, { left: `${track.left}px`, right: "auto", width: `${track.width}px` });
 
         const bloom = document.createElement("span");
         bloom.className = underglowBloomClass;
         layer.append(bloom);
-        animations.push(bloom.animate([
-            { opacity: 1, transform: "scale(.9)" },
+        const opening = animate(bloom, [
+            { opacity: .74, transform: "scale(.9)" },
             { opacity: 1, transform: "scale(1)", offset: .625 },
             { opacity: 0, transform: "scale(1.12)" },
-        ], { duration: underglowDuration * .44, fill: "backwards" }));
-
-        for (const direction of ["left", "right"]) {
+        ], { duration: underglowDuration * .44 });
+        const pulses = ["left", "right"].map(direction => {
             const pulse = document.createElement("span");
             pulse.setAttribute(underglowPulseAttribute, direction);
             rail.append(pulse);
-            const sign = direction === "left" ? -1 : 1;
-            const frames = underglowSamples.map(({ offset, radius, opacity, distance }) => {
-                const center = track.origin + sign * track.travel * distance;
-                const toEdge = direction === "left" ? center : track.width - center;
-                return {
-                    offset,
-                    transform: `translateX(${center - underglowRadius}px) scaleX(${radius / underglowRadius})`,
-                    opacity: opacity * Math.min(1, Math.max(0, (toEdge + radius * .5) / radius)),
-                };
-            });
-            animations.push(pulse.animate(frames, { duration: underglowDuration, fill: "backwards" }));
+            return animate(pulse, [], { duration: underglowDuration });
+        });
+        return { layer, rail, animations: [opening, ...pulses], pulses };
+    }
+
+    function playUnderglow(keyboard, hit, reduced) {
+        const track = measureUnderglow(keyboard, hit, reduced);
+        if (!track || !document.body) return;
+        if (!underglowOverlay || !underglowOverlay.root.isConnected ||
+            underglowOverlay.keyboard !== keyboard || underglowOverlay.reduced !== reduced) {
+            clearUnderglowOverlay();
+            const root = document.createElement("div");
+            root.className = underglowOverlayClass;
+            root.setAttribute("aria-hidden", "true");
+            if (typeof root.showPopover === "function") root.setAttribute("popover", "manual");
+            document.body.append(root);
+            underglowOverlay = { root, keyboard, reduced, slots: [], next: 0 };
+            try {
+                root.showPopover?.();
+            } catch {
+                root.removeAttribute("popover");
+            }
         }
+        const { root, slots, next } = underglowOverlay;
+        const slot = slots[next] ||= createUnderglowSlot(root, reduced);
+        underglowOverlay.next = (next + 1) % maxUnderglowTracks;
+
+        const { layer, rail, animations, pulses } = slot;
+        for (const animation of animations) animation.cancel();
+        const top = !reduced && Math.random() < .5;
+        layer.setAttribute(underglowSideAttribute, top ? "top" : "bottom");
+        Object.assign(layer.style, { left: `${track.x}px`, top: `${track.y + (top ? 3 : 4)}px`,
+            width: `${track.keyWidth}px`, height: `${track.keyHeight}px` });
+        if (pulses) {
+            Object.assign(rail.style, { left: `${track.left}px`, right: "auto", width: `${track.width}px` });
+            pulses.forEach((animation, index) => {
+                const sign = index === 0 ? -1 : 1;
+                animation.effect.setKeyframes(underglowSamples.map(({ offset, radius, opacity, distance }) => {
+                    const center = track.origin + sign * track.travel * distance;
+                    const toEdge = index === 0 ? center : track.width - center;
+                    return { offset,
+                        transform: `translateX(${center - underglowRadius}px) scaleX(${radius / underglowRadius})`,
+                        opacity: opacity * Math.min(1, Math.max(0, (toEdge + radius * .5) / radius)),
+                    };
+                }));
+            });
+        }
+        for (const animation of animations) animation.play();
     }
 
     function queueKeyEffect(component, target) {
@@ -792,7 +874,8 @@
         if (!hit) return;
         pendingKeyEffects.delete(hit);
         pendingKeyEffects.set(hit, component);
-        if (pendingKeyEffects.size > maxVisualPressesPerFrame) {
+        const maxPending = typingSettings.key_press_effect === "RGB Underglow" ? 1 : maxVisualPressesPerFrame;
+        if (pendingKeyEffects.size > maxPending) {
             pendingKeyEffects.delete(pendingKeyEffects.keys().next().value);
         }
         if (!keyEffectFrame) keyEffectFrame = requestAnimationFrame(() => {
@@ -819,9 +902,7 @@
         if (!cap) return;
         const reduced = reduceMotion.matches && !typingSettings.full_key_press_motion;
         if (name === "RGB Underglow") {
-            const track = !reduced && measureUnderglow(hit);
-            const side = track && Math.random() < .5 ? "top" : "bottom";
-            showKeyEffect(hit, cap, name, !track, { track, side });
+            playUnderglow(component.m_keyboardDiv, hit, reduced);
             return;
         }
         if (name !== "Edge Wave") {
@@ -844,14 +925,10 @@
         }
     }
 
-    function showKeyEffect(hit, cap, name, reduced, { edge, track, side, appearance } = {}) {
+    function showKeyEffect(hit, cap, name, reduced, { edge, appearance } = {}) {
         const current = activeKeyEffects.get(hit);
         if (edge && current && !current.edge) return;
         stopKeyEffect(hit);
-        if (track) {
-            const sweeps = [...activeKeyEffects].filter(([, effect]) => effect.track);
-            if (sweeps.length >= maxUnderglowTracks) stopKeyEffect(sweeps[0][0]);
-        }
         if (activeKeyEffects.size >= 10) {
             let echo;
             for (const [key, effect] of activeKeyEffects) {
@@ -873,7 +950,6 @@
         const layer = legend || (name === "Spring" && !reduced) ? null : document.createElement("span");
         if (layer) {
             layer.setAttribute(effectAttribute, name);
-            if (side) layer.setAttribute(underglowSideAttribute, side);
             if (appearance) {
                 Object.assign(layer.style, appearance.style);
                 if (appearance.axis) layer.style.setProperty("--mk-wave-axis", appearance.axis);
@@ -884,33 +960,29 @@
         }
         let effect = edge ? waveEcho : keyEffects[name];
         if (legend) effect = flashLegend;
-        else if (reduced) effect = { frames: [{ opacity: .86 }, { opacity: .77, offset: .42 }, { opacity: 0 }], duration: 230 };
+        else if (reduced) effect = reducedEffect;
         const { frames, duration, easing = "ease-out", delay = 0 } = effect;
         hit.setAttribute(effectHostAttribute, name);
         legend?.setAttribute(flashLegendAttribute, "");
-        const parts = [];
         let animation;
         try {
             animation = (legend ?? layer ?? cap).animate(frames, { duration, delay, easing, fill: "backwards" });
-            if (name === "RGB Underglow") playUnderglowParts(layer, track, parts);
             const deadline = window.setTimeout(() => {
                 if (activeKeyEffects.get(hit)?.animation === animation) stopKeyEffect(hit);
             }, delay + duration + 60);
             const clean = () => {
                 clearTimeout(deadline);
                 layer?.remove();
-                for (const part of parts) part.cancel();
                 if (activeKeyEffects.get(hit)?.animation === animation) {
                     activeKeyEffects.delete(hit);
                     hit.removeAttribute(effectHostAttribute);
                     legend?.removeAttribute(flashLegendAttribute);
                 }
             };
-            activeKeyEffects.set(hit, { animation, clean, edge, track: !!track });
+            activeKeyEffects.set(hit, { animation, clean, edge });
             void animation.finished.then(clean, clean);
         } catch {
             animation?.cancel();
-            for (const part of parts) part.cancel();
             layer?.remove();
             hit.removeAttribute(effectHostAttribute);
             legend?.removeAttribute(flashLegendAttribute);
@@ -973,11 +1045,12 @@
         return button;
     }
 
-    function setControl(button, mode, label, path) {
+    function setControl(button, mode, label, path, pressed) {
         if (!button || button.dataset.mode === mode) return;
         button.dataset.mode = mode;
         button.title = label;
         button.setAttribute("aria-label", label);
+        button.setAttribute("aria-pressed", String(pressed));
         button.innerHTML = `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"
             fill="none" stroke="currentColor" stroke-width="${glyphStroke}" stroke-linecap="round"
             stroke-linejoin="round"><path d="${path}"/></svg>`;
@@ -985,8 +1058,35 @@
 
     function removeControls() {
         controlsResize.disconnect();
+        cancelAnimationFrame(controlsFrame);
+        controlsFrame = 0;
+        toolbarRow?.parentElement?.removeEventListener("transitionend", repositionAfterTransition);
+        toolbarRow?.remove();
+        toolbarRow = undefined;
         toolbarRoot = undefined;
-        document.getElementById(controlsId)?.remove();
+    }
+
+    function repositionAfterTransition(event) {
+        if (event.target === toolbarRoot || event.target === toolbarRow?.parentElement) queueControlsPosition();
+    }
+
+    function queueControlsPosition() {
+        if (!toolbarRow || controlsFrame) return;
+        controlsFrame = requestAnimationFrame(() => {
+            controlsFrame = 0;
+            const root = toolbarRoot;
+            const row = toolbarRow;
+            const host = row?.parentElement;
+            if (!root?.isConnected || !host) return;
+            if (row.hasAttribute("popover")) {
+                const bounds = root.getBoundingClientRect();
+                row.style.left = `${bounds.left + 10}px`;
+                row.style.right = `${innerWidth - bounds.right + 10}px`;
+                row.style.bottom = `${innerHeight - bounds.top + 6}px`;
+            } else {
+                row.style.bottom = `${host.clientHeight - root.offsetTop + 6}px`;
+            }
+        });
     }
 
     function showControls(root = document.querySelector(board)) {
@@ -996,7 +1096,7 @@
             removeControls();
             return;
         }
-        let row = document.getElementById(controlsId);
+        let row = toolbarRow;
         if (row?.parentElement !== host || row.dataset.splitAvailable !== String(!!canSplit) ||
             toolbarRoot !== root) {
             removeControls();
@@ -1029,36 +1129,28 @@
             host.appendChild(row);
             row.showPopover?.();
             toolbarRoot = root;
+            toolbarRow = row;
             controlsResize.observe(root);
+            host.addEventListener("transitionend", repositionAfterTransition);
+            queueControlsPosition();
         }
         const previewButton = document.getElementById(toggleId);
         if (previewButton) {
             setControl(previewButton, previewDismissed ? "off" : "on",
                 previewDismissed ? "Show typing preview" : "Hide typing preview",
-                previewDismissed ? keyboardIcons.eyeOff : keyboardIcons.eye);
-            previewButton.setAttribute("aria-pressed", String(!previewDismissed));
+                previewDismissed ? keyboardIcons.eyeOff : keyboardIcons.eye, !previewDismissed);
         }
         const splitButton = document.getElementById(splitButtonId);
         setControl(splitButton, splitMode ? "split" : "full",
             splitMode ? "Switch to full keyboard" : "Switch to split keyboard",
-            splitMode ? keyboardIcons.full : keyboardIcons.split);
-        splitButton?.setAttribute("aria-pressed", String(splitMode));
-        if (row.hasAttribute("popover")) {
-            const bounds = root.getBoundingClientRect();
-            row.style.left = `${bounds.left + 10}px`;
-            row.style.right = `${innerWidth - bounds.right + 10}px`;
-            row.style.bottom = `${innerHeight - bounds.top + 6}px`;
-        } else {
-            row.style.bottom = `${host.clientHeight - root.offsetTop + 6}px`;
-        }
+            splitMode ? keyboardIcons.full : keyboardIcons.split, splitMode);
         return row;
     }
 
     function showPreview() {
         cancelAnimationFrame(previewUpdateFrame);
         previewUpdateFrame = 0;
-        const root = document.querySelector(board);
-        const host = showControls(root);
+        const host = toolbarRow?.isConnected ? toolbarRow : showControls();
         if (!host || (!typed && previewCaret === null) || previewDismissed) {
             removePreview();
             return;
@@ -1096,14 +1188,20 @@
         const high = Math.min(limit, selectionEnd);
         const caret = strip.querySelector("[data-mk-preview-caret]");
         const mark = strip.querySelector("mark");
-        strip.firstChild.data = typed.slice(start, low);
-        mark.firstChild.data = typed.slice(low, high);
-        strip.lastChild.data = typed.slice(high, limit);
+        const parts = [
+            [strip.firstChild, typed.slice(start, low)],
+            [mark.firstChild, typed.slice(low, high)],
+            [strip.lastChild, typed.slice(high, limit)],
+        ];
+        for (const [node, text] of parts) {
+            if (node.data !== text) node.data = text;
+        }
         const afterCaret = offset === selectionStart ? mark : strip.lastChild;
         if (caret.nextSibling !== afterCaret) strip.insertBefore(caret, afterCaret);
         if (!revealCaretFrame) {
             revealCaretFrame = requestAnimationFrame(() => {
                 revealCaretFrame = 0;
+                if (strip.scrollWidth <= strip.clientWidth && !strip.scrollLeft) return;
                 const bounds = strip.getBoundingClientRect();
                 const bar = caret.firstElementChild.getBoundingClientRect();
                 if (bar.left < bounds.left + 14) strip.scrollLeft -= bounds.left + 14 - bar.left;
@@ -1913,26 +2011,109 @@
         }
     }
 
-    // The theme highlights a default key while no key has gamepad focus. Mirror
-    // "some key has focus" in an attribute so the stylesheet does not need a
-    // keyboard-wide :has(), which Steam re-evaluates for every key on each press.
+    // Keep Steam's focus and press styling local to the changed keys.
     const focusAttribute = "data-mk-key-focus";
+    const capTouchedAttribute = "data-mk-cap-touched";
+    const capPressedAttribute = "data-mk-cap-pressed";
+    const capToggledAttribute = "data-mk-cap-toggled";
+    const legendAttributes = ["data-mk-key-glyph", "data-mk-legend-art", "data-mk-direct-svg",
+        "data-mk-cap-svg", "data-mk-dual-legend", "data-mk-shift-legend"];
+    const trackedKeyAttributes = [capTouchedAttribute, capPressedAttribute, capToggledAttribute, ...legendAttributes];
     let focusKeyboard;
+    let keyboardBacking;
     const focusObserver = new MutationObserver(records => {
         const keyboard = focusKeyboard;
-        if (!keyboard || !records.some(record => record.target.hasAttribute?.("data-key-row"))) return;
-        keyboard.toggleAttribute(focusAttribute, !!keyboard.querySelector("[data-key-row].gpfocus"));
-        if (!document.getElementById(controlsId)) showControls(keyboard);
+        if (!keyboard) return;
+        let moved = false;
+        const changedLegends = new Set();
+        for (const record of records) {
+            const target = record.target;
+            if (record.type === "attributes") {
+                if (target.matches?.(keyCapSelector)) updateCapStyle(target.parentElement, target);
+                else if (target.parentElement?.matches(keyCapSelector)) changedLegends.add(target.parentElement);
+                else if (record.attributeName === "src") {
+                    const cap = target.closest?.(keyCapSelector);
+                    if (cap) changedLegends.add(cap);
+                }
+                if (target.matches?.(keyHitSelector)) {
+                    const heldFocus = /(?:^|\s)gpfocus(?:\s|$)/.test(record.oldValue ?? "");
+                    moved ||= heldFocus !== target.classList.contains("gpfocus");
+                }
+            } else if (target.matches?.(keyHitSelector)) {
+                const cap = target.querySelector(effectCapSelector);
+                updateCapStyle(target, cap);
+                if (cap) changedLegends.add(cap);
+            } else {
+                const cap = target.closest?.(keyCapSelector);
+                if (cap) {
+                    changedLegends.add(cap);
+                } else {
+                    for (const node of record.addedNodes) {
+                        for (const added of node.querySelectorAll?.(keyCapSelector) ?? []) {
+                            updateCapStyle(added.parentElement, added);
+                            changedLegends.add(added);
+                        }
+                    }
+                }
+            }
+        }
+        for (const cap of changedLegends) if (keyboard.contains(cap)) updateLegendStyle(cap);
+        if (moved) keyboard.toggleAttribute(focusAttribute, !!keyboard.querySelector("[data-key-row].gpfocus"));
+        if (moved && !toolbarRow?.isConnected) showControls(keyboard);
     });
+
+    function updateCapStyle(hit, cap) {
+        if (!hit?.matches(keyHitSelector)) return;
+        const touched = cap?.classList.contains(capTouchClass);
+        const toggled = cap?.classList.contains(capToggleClass) || cap?.classList.contains(capOneShotClass);
+        hit.toggleAttribute(capTouchedAttribute, !!touched);
+        hit.toggleAttribute(capToggledAttribute, !!toggled);
+        hit.toggleAttribute(capPressedAttribute, !!(toggled || touched));
+    }
+
+    function updateLegendStyle(cap) {
+        const [glyph, art, svg, capSvg, dual, shifted] = legendAttributes;
+        let hasSvg = false;
+        let hasDual = false;
+        let hasShifted = false;
+        for (const legend of cap.children) {
+            const isShifted = legend.classList.contains(shiftedLegend);
+            hasShifted ||= isShifted && legend.classList.contains(shiftActiveClass);
+            const images = [...legend.querySelectorAll(":scope > img[src]")].map(image => image.getAttribute("src").split("/").at(-1));
+            const names = images.join(" ");
+            if (names && legend.getAttribute(glyph) !== names) legend.setAttribute(glyph, names);
+            if (!names) legend.removeAttribute(glyph);
+            if (legend.localName !== "span") continue;
+            const directSvg = !!legend.querySelector(":scope > svg");
+            legend.toggleAttribute(svg, directSvg);
+            legend.toggleAttribute(art, !!legend.querySelector("svg, img"));
+            hasSvg ||= directSvg;
+            hasDual ||= !legend.classList.contains(altGrLegend) && (isShifted || legend.classList.contains(inactiveLegend));
+        }
+        cap.toggleAttribute(capSvg, hasSvg);
+        cap.toggleAttribute(dual, hasDual);
+        cap.toggleAttribute(shifted, hasShifted);
+    }
 
     function trackKeyFocus(keyboard) {
         if (focusKeyboard === keyboard) return;
         focusObserver.disconnect();
         focusKeyboard?.removeAttribute(focusAttribute);
+        keyboardBacking?.removeAttribute("data-mk-keyboard-backing");
+        focusKeyboard?.querySelectorAll(trackedKeyAttributes.map(attribute => `[${attribute}]`).join(",")).forEach(node => {
+            for (const attribute of trackedKeyAttributes) node.removeAttribute(attribute);
+        });
         focusKeyboard = keyboard;
+        keyboardBacking = keyboard?.closest(keyboardContainer)?.parentElement;
+        keyboardBacking?.setAttribute("data-mk-keyboard-backing", "");
         if (keyboard) {
             keyboard.toggleAttribute(focusAttribute, !!keyboard.querySelector("[data-key-row].gpfocus"));
-            focusObserver.observe(keyboard, { attributes: true, attributeFilter: ["class"], subtree: true });
+            for (const cap of keyboard.querySelectorAll(`${hitSelector} > ${keyCapSelector}`)) {
+                updateCapStyle(cap.parentElement, cap);
+                updateLegendStyle(cap);
+            }
+            focusObserver.observe(keyboard, { childList: true, attributes: true, attributeOldValue: true,
+                attributeFilter: ["class", "src"], subtree: true });
         }
     }
 
@@ -1988,6 +2169,7 @@
     };
     observer.observe(document.documentElement, { childList: true, subtree: true });
     reduceMotion.addEventListener("change", clearKeyEffects, { signal: spaceTouchListeners.signal });
+    window.addEventListener("resize", queueControlsPosition, { signal: spaceTouchListeners.signal });
     document.addEventListener("pointerdown", resetOnOutsidePointer, true);
     const spaceTouchOptions = { capture: true, passive: false, signal: spaceTouchListeners.signal };
     document.addEventListener("touchstart", startSpaceTouch, spaceTouchOptions);
