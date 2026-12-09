@@ -78,7 +78,6 @@
     const legendClasses = ["__MK_EFFECT_LEGEND_HINTS__"];
     const [shiftedLegend, inactiveLegend, altGrLegend] = legendClasses;
     const shiftActiveClass = "__MK_SHIFT_ACTIVE_CLASS__";
-    const keyboardContainer = `.DefaultTheme.${CSS.escape("__MK_KEYBOARD_CONTAINER_CLASS__")}`;
     const legendHints = legendClasses.map(name => `.${CSS.escape(name)}`).join(", ");
     const effectLegendSelector = `:scope > span:not(${legendHints}):not(:has(svg, img))`;
     const effectAttribute = "data-mk-key-effect";
@@ -543,6 +542,7 @@
     let segmentedText = "";
     let caretStops = [0];
     let managerPatch;
+    let typingTarget = null;
     const typingSettings = {
         shift_double_tap_lock: settings.shift_double_tap_lock !== false,
         double_space_period: settings.double_space_period !== false,
@@ -989,15 +989,36 @@
         }
     }
 
-    function secretField(manager) {
-        const props = manager?.m_ActiveElementProps;
-        if (!props || typeof props !== "object") return false;
+    const previewInputTypes = new Set(["text", "search", "email", "url", "tel"]);
+    const privateAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[\w-]+)(?=\s|$)/i;
+
+    function publicTextEditor(manager) {
         try {
-            return Object.entries(props).some(([name, value]) =>
+            const props = manager?.m_ActiveElementProps;
+            if (typeof props?.BIsElementValidForInput !== "function" || !props.BIsElementValidForInput()) return null;
+            let field = manager.m_ownerWindow?.document?.activeElement;
+            while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+            if (!field?.isConnected || field.disabled || field.readOnly) return null;
+            const textEditor = field.localName === "input" ? previewInputTypes.has(field.type) :
+                field.localName === "textarea" || field.isContentEditable;
+            if (!textEditor || privateAutocomplete.test(field.getAttribute("autocomplete") ?? "")) return null;
+            const textSecurity = field.style?.webkitTextSecurity;
+            if (textSecurity && textSecurity !== "none") return null;
+            const privateTarget = Object.entries(props).some(([name, value]) =>
                 (/passw/i.test(name) && value) || (typeof value === "string" && /passw/i.test(value)));
+            return privateTarget ? null : field;
         } catch {
-            return false;
+            return null;
         }
+    }
+
+    function syncTypingTarget(manager) {
+        const target = publicTextEditor(manager);
+        if (target !== typingTarget) {
+            resetInputTarget();
+            typingTarget = target;
+        }
+        return target;
     }
 
     const toggleId = "masterkeyboard-typing-preview-toggle";
@@ -1150,6 +1171,7 @@
     function showPreview() {
         cancelAnimationFrame(previewUpdateFrame);
         previewUpdateFrame = 0;
+        if (!syncTypingTarget(managerPatch?.manager)) return;
         const host = toolbarRow?.isConnected ? toolbarRow : showControls();
         if (!host || (!typed && previewCaret === null) || previewDismissed) {
             removePreview();
@@ -1226,7 +1248,7 @@
     }
 
     function movePreviewCaret(steps, extend = false) {
-        if (!typingPreview || previewDismissed || !typed || secretField(managerPatch?.manager)) return 0;
+        if (!typingPreview || previewDismissed || !syncTypingTarget(managerPatch?.manager) || !typed) return 0;
         if (typed !== segmentedText) {
             segmentedText = typed;
             caretStops = [0];
@@ -1251,11 +1273,8 @@
     }
 
     function activeTextField(manager) {
-        const props = manager.m_ActiveElementProps;
-        if (typeof props?.BIsElementValidForInput !== "function" || !props.BIsElementValidForInput()) return null;
-        const field = manager.m_ownerWindow?.document?.activeElement;
-        return field?.type !== "password" && typeof field?.selectionStart === "number" &&
-            typeof field.setSelectionRange === "function" ? field : null;
+        const field = publicTextEditor(manager);
+        return typeof field?.selectionStart === "number" && typeof field.setSelectionRange === "function" ? field : null;
     }
 
     function extendTextSelection(field, presses, left) {
@@ -1298,8 +1317,8 @@
         queuePreviewUpdate();
     }
 
-    function trackKey(manager, key, shift) {
-        if (typeof key !== "string" || secretField(manager)) {
+    function trackKey(key, shift) {
+        if (typeof key !== "string") {
             if (typed) resetPreview();
             return;
         }
@@ -1340,8 +1359,8 @@
         replacePreviewText(before, after);
     }
 
-    function trackCommand(command) {
-        if (!typingPreview) return;
+    function trackCommand(manager, command) {
+        if (!typingPreview || !syncTypingTarget(manager)) return;
         if (command === "a") {
             selectionAnchor = 0;
             previewCaret = null;
@@ -1372,6 +1391,7 @@
     }
 
     function resetInputTarget() {
+        typingTarget = null;
         clearSpaceGesture();
         resetPreview();
         resetTyping();
@@ -1384,7 +1404,7 @@
         const component = managerPatch?.component;
         if (!event.cancelable || !hit ||
             !component?.m_keyboardDiv?.contains(hit) || !isQwerty(component) ||
-            typeof component.TypeKey !== "function") return;
+            typeof component.TypeKey !== "function" || !syncTypingTarget(managerPatch?.manager)) return;
         const layer = state(component);
         if (layer.ctrl || layer.alt) return;
 
@@ -1517,13 +1537,14 @@
         const original = manager.HandleVirtualKeyDown;
         const owned = Object.hasOwn(manager, "HandleVirtualKeyDown");
         const wrapped = function(key, shift) {
+            const target = syncTypingTarget(this);
             const hasDeadKey = !!this.m_strDeadKeyPending;
             // A pending dead key re-enters with the combined character. Let Steam compose it first.
             const combining = hasDeadKey && this.m_strDeadKeyNext?.includes(key);
             const send = (text, shiftedKey) => {
-                if (typingPreview && !combining) {
+                if (target && typingPreview && !combining) {
                     try {
-                        trackKey(this, text, shiftedKey);
+                        trackKey(text, shiftedKey);
                     } catch {
                         // The preview must never get in the way of typing.
                     }
@@ -1533,7 +1554,7 @@
             const active = managerPatch?.component;
             if (!active?.m_keyboardDiv?.isConnected || this.IsShowingVirtualKeyboard?.Value === false ||
                 !isQwerty(active) || state(active).secondary ||
-                hasDeadKey || secretField(this) || (!typingSettings.double_space_period && !typingSettings.sentence_capitalization)) {
+                hasDeadKey || !target || (!typingSettings.double_space_period && !typingSettings.sentence_capitalization)) {
                 resetTyping();
                 return send(key, shift);
             }
@@ -1815,14 +1836,15 @@
     }
 
     function dispatchEditorShortcut(component, command) {
+        const manager = component.props.VirtualKeyboardManager;
         if (command === "v") {
-            component.props.VirtualKeyboardManager.HandleVirtualKeyDown("VKPaste", false);
+            manager.HandleVirtualKeyDown("VKPaste", false);
             return true;
         }
         if (!Object.hasOwn(editorShortcuts, command)) return false;
-        trackCommand(command);
+        trackCommand(manager, command);
         if (command === "c" || command === "x") {
-            const field = activeTextField(component.props.VirtualKeyboardManager);
+            const field = activeTextField(manager);
             if (field && field.selectionStart !== field.selectionEnd &&
                 field.ownerDocument.execCommand(command === "c" ? "copy" : "cut")) return true;
         }
@@ -2012,6 +2034,7 @@
     }
 
     // Keep Steam's focus and press styling local to the changed keys.
+    const keyStateTracked = "data-mk-key-state-tracked";
     const focusAttribute = "data-mk-key-focus";
     const capTouchedAttribute = "data-mk-cap-touched";
     const capPressedAttribute = "data-mk-cap-pressed";
@@ -2020,7 +2043,6 @@
         "data-mk-cap-svg", "data-mk-dual-legend", "data-mk-shift-legend"];
     const trackedKeyAttributes = [capTouchedAttribute, capPressedAttribute, capToggledAttribute, ...legendAttributes];
     let focusKeyboard;
-    let keyboardBacking;
     const focusObserver = new MutationObserver(records => {
         const keyboard = focusKeyboard;
         if (!keyboard) return;
@@ -2098,14 +2120,12 @@
     function trackKeyFocus(keyboard) {
         if (focusKeyboard === keyboard) return;
         focusObserver.disconnect();
+        focusKeyboard?.removeAttribute(keyStateTracked);
         focusKeyboard?.removeAttribute(focusAttribute);
-        keyboardBacking?.removeAttribute("data-mk-keyboard-backing");
         focusKeyboard?.querySelectorAll(trackedKeyAttributes.map(attribute => `[${attribute}]`).join(",")).forEach(node => {
             for (const attribute of trackedKeyAttributes) node.removeAttribute(attribute);
         });
         focusKeyboard = keyboard;
-        keyboardBacking = keyboard?.closest(keyboardContainer)?.parentElement;
-        keyboardBacking?.setAttribute("data-mk-keyboard-backing", "");
         if (keyboard) {
             keyboard.toggleAttribute(focusAttribute, !!keyboard.querySelector("[data-key-row].gpfocus"));
             for (const cap of keyboard.querySelectorAll(`${hitSelector} > ${keyCapSelector}`)) {
@@ -2114,6 +2134,7 @@
             }
             focusObserver.observe(keyboard, { childList: true, attributes: true, attributeOldValue: true,
                 attributeFilter: ["class", "src"], subtree: true });
+            keyboard.setAttribute(keyStateTracked, "");
         }
     }
 
@@ -2170,6 +2191,8 @@
     observer.observe(document.documentElement, { childList: true, subtree: true });
     reduceMotion.addEventListener("change", clearKeyEffects, { signal: spaceTouchListeners.signal });
     window.addEventListener("resize", queueControlsPosition, { signal: spaceTouchListeners.signal });
+    window.addEventListener("blur", resetInputTarget, { signal: spaceTouchListeners.signal });
+    document.addEventListener("focusout", resetInputTarget, { capture: true, signal: spaceTouchListeners.signal });
     document.addEventListener("pointerdown", resetOnOutsidePointer, true);
     const spaceTouchOptions = { capture: true, passive: false, signal: spaceTouchListeners.signal };
     document.addEventListener("touchstart", startSpaceTouch, spaceTouchOptions);

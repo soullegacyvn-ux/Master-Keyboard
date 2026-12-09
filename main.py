@@ -214,7 +214,13 @@ def optimize_live_css(css, aliases):
       style. Steam's keyboard spans the window, so the container's inline size
       is the viewport width minus the keyboard's 4px of side padding.
     """
-    css = KEY_FOCUS_QUERY.sub(":not([data-mk-key-focus])", css)
+    tracked = "[data-mk-key-state-tracked], [data-mk-key-state-tracked] *"
+
+    def key_state(match, marker):
+        # Native layouts and Steam pages without the layout hook keep their original selectors.
+        return f":is(:where({tracked}){marker}, :where(:not({tracked})){match[0]})"
+
+    css = KEY_FOCUS_QUERY.sub(lambda match: key_state(match, ":not([data-mk-key-focus])"), css)
     css = LAYOUT_QUERY.sub(lambda match: {
         "Fn": '[data-mk-layout="typing"]',
         "ABC": '[data-mk-layout="fn"]',
@@ -227,39 +233,35 @@ def optimize_live_css(css, aliases):
     def cap_state(match):
         if match[1] == cap:
             states = {name.strip() for name in match[2].split(",")}
-            # The second attribute preserves the original specificity.
             if states == pressed:
-                return "[data-mk-cap-pressed][data-key-row]"
+                return key_state(match, "[data-mk-cap-pressed]")
             if states == toggled:
-                return "[data-mk-cap-toggled][data-key-row]"
+                return key_state(match, "[data-mk-cap-toggled]")
         return match[0]
 
     css = CAP_STATE_QUERY.sub(cap_state, css)
     touch = aliases[CAP_STYLE_CLASSES[0]]
     css = re.sub(rf":has\(\s*>\s*\.{re.escape(cap)}\.{re.escape(touch)}\s*\)",
-                 "[data-mk-cap-touched][data-key-row]", css)
+                 lambda match: key_state(match, "[data-mk-cap-touched]"), css)
 
     def glyph_state(match):
         names = GLYPH_NAMES.findall(match[1])
         choices = ", ".join(f'[data-mk-key-glyph~="{name}"]' for name in names)
-        return f":is(:where({choices}), img[src]:not(*))" if choices else match[0]
+        return key_state(match, f":is({choices})") if choices else match[0]
 
     css = GLYPH_QUERY.sub(glyph_state, css)
     shifted, inactive, altgr, shift_active = (re.escape(aliases[name]) for name in KEY_LEGEND_CLASSES)
-    container = re.escape(aliases["virtualkeyboardcontainer_VirtualKeyboardContainer"])
     relations = (
         (rf":has\(\s*>\s*span:not\(\.{altgr}\):is\(\s*\.{shifted},\s*\.{inactive}\s*\)\s*\)",
-         ":is(:where([data-mk-dual-legend]), span[class][class]:not(*))"),
+         "[data-mk-dual-legend]"),
         (rf":has\(\s*>\s*\.{shifted}\.{shift_active}\s*\)",
-         "[data-mk-shift-legend][data-mk-shift-legend]"),
-        (r":has\(\s*svg,\s*img\s*\)", ":is(:where([data-mk-legend-art]), img:not(*))"),
-        (r":has\(\s*>\s*span\s*>\s*svg\s*\)", ":is(:where([data-mk-cap-svg]), span > svg:not(*))"),
-        (r":has\(\s*>\s*svg\s*\)", ":is(:where([data-mk-direct-svg]), svg:not(*))"),
-        (rf":has\(\s*>\s*\.DefaultTheme\.{container}\s*\)",
-         "[data-mk-keyboard-backing][data-mk-keyboard-backing]"),
+         "[data-mk-shift-legend]"),
+        (r":has\(\s*svg,\s*img\s*\)", "[data-mk-legend-art]"),
+        (r":has\(\s*>\s*span\s*>\s*svg\s*\)", "[data-mk-cap-svg]"),
+        (r":has\(\s*>\s*svg\s*\)", "[data-mk-direct-svg]"),
     )
     for pattern, marker in relations:
-        css = re.sub(pattern, marker, css)
+        css = re.sub(pattern, lambda match: key_state(match, marker), css)
     css = re.sub(r"container-type:\s*inline-size;", "", css)
     css = re.sub(r"container:\s*[\w-]+\s*/\s*inline-size;", "", css)
     css = re.sub(r"@container\s+[\w-]+\s*\(max-width:\s*(\d+)px\)",
@@ -1117,7 +1119,6 @@ class Plugin:
             self.settings["enabled"] = False
         cap_class = self.theme.aliases["virtualkeyboard_KeyboardKey_2KhPX"]
         legend_classes = [self.theme.aliases[name] for name in KEY_LEGEND_CLASSES]
-        container_class = self.theme.aliases["virtualkeyboardcontainer_VirtualKeyboardContainer"]
         self.reference_script = (
             (assets / "reference-layout.js").read_text(encoding="utf-8")
             .replace('"__MK_BACKEND_NAME__"', json.dumps(PLUGIN_NAME))
@@ -1125,7 +1126,6 @@ class Plugin:
             .replace('["__MK_CAP_STYLE_CLASSES__"]', json.dumps([self.theme.aliases[name] for name in CAP_STYLE_CLASSES]))
             .replace('["__MK_EFFECT_LEGEND_HINTS__"]', json.dumps(legend_classes[:3]))
             .replace('"__MK_SHIFT_ACTIVE_CLASS__"', json.dumps(legend_classes[3]))
-            .replace('"__MK_KEYBOARD_CONTAINER_CLASS__"', json.dumps(container_class))
         )
         self.reference_revision = hashlib.sha256(self.reference_script.encode()).hexdigest()
         self.desired = self.theme.stylesheet(self.live_settings())
