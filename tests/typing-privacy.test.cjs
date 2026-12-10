@@ -46,6 +46,7 @@ function setup(field, props, previewStrip = null) {
         externalPreview: undefined,
         performance: { now: () => 100 },
         AbortController,
+        Node: { TEXT_NODE: 3 },
         typingSettings: { sentence_capitalization: true },
         previewId: 'masterkeyboard-typing-preview',
         document: { getElementById: () => previewStrip },
@@ -121,6 +122,21 @@ test('public fields provide existing text and selection before typing and follow
     assert.equal(keyboard.preview(), null);
     assert.equal(keyboard.smartCount(), 2);
     assert.deepEqual(keyboard.sent, ['a', 'b', 'c']);
+});
+
+test('single-node contenteditable uses native selection offsets without constructing DOM ranges', () => {
+    const node = { nodeType: 3 };
+    const field = {
+        localName: 'div', isContentEditable: true, isConnected: true,
+        textContent: 'a𠀀bc', firstChild: node, lastChild: node,
+        addEventListener() {}, getAttribute() { return null; },
+    };
+    const keyboard = setup(field, validProps);
+    const ownerDocument = field.ownerDocument = keyboard.manager.m_ownerWindow.document;
+    ownerDocument.addEventListener = () => {};
+    ownerDocument.getSelection = () => ({ anchorNode: node, focusNode: node, anchorOffset: 3, focusOffset: 1 });
+    ownerDocument.createRange = () => assert.fail('A single text node needs no range');
+    assert.deepEqual(Array.from(keyboard.preview()), ['a𠀀bc', 3, 1]);
 });
 
 test('Steam inline keyboard can use the active native focus tree when document focus is virtual', () => {

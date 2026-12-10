@@ -226,6 +226,7 @@
             inset: 0 auto 0 0;
             width: ${2 * underglowRadius}px;
             opacity: 0;
+            will-change: transform, opacity;
             background: radial-gradient(ellipse closest-side,
                 color-mix(in srgb, var(--mk-rgb-pulse-color) 54%, transparent), transparent);
         }
@@ -256,6 +257,7 @@
             height: 26px;
             clip-path: inset(47% 0 0);
             opacity: 0;
+            will-change: transform, opacity;
             transform-origin: 50% 65%;
             background:
                 radial-gradient(ellipse 45% 34% at 50% 65%, rgb(250 196 255 / .87), transparent),
@@ -417,6 +419,8 @@
     const controlsId = "masterkeyboard-keyboard-controls";
     let toolbarRoot;
     let toolbarRow;
+    let toolbarPreviewButton;
+    let toolbarSplitButton;
     let controlsFrame = 0;
     const controlsResize = new ResizeObserver(queueControlsPosition);
 
@@ -527,7 +531,7 @@
     const spaceKey = '[data-key=" "][data-key-row]';
     const shiftKey = '[data-key="Shift"][data-key-row]';
     const spaceSwipeStep = 14;
-    const spaceTouchListeners = new AbortController();
+    const layoutListeners = new AbortController();
     let spaceGesture;
 
     // Show the current text above the keyboard when it covers the field.
@@ -590,7 +594,7 @@
             clearKeyEffects();
         }
         if (changed) {
-            if (!typingSettings.space_cursor_swipe) clearSpaceGesture();
+            trackSpaceGestures();
             resetTyping();
             const component = managerPatch?.component;
             if (component) state(component).lastShiftTap = undefined;
@@ -853,26 +857,37 @@
         underglowOverlay.next = (next + 1) % maxUnderglowTracks;
 
         const { layer, rail, animations, pulses } = slot;
-        for (const animation of animations) animation.cancel();
         const top = !reduced && Math.random() < .5;
-        layer.setAttribute(underglowSideAttribute, top ? "top" : "bottom");
-        Object.assign(layer.style, { left: `${track.x}px`, top: `${track.y + (top ? 3 : 4)}px`,
-            width: `${track.keyWidth}px`, height: `${track.keyHeight}px` });
-        if (pulses) {
-            Object.assign(rail.style, { left: `${track.left}px`, right: "auto", width: `${track.width}px` });
-            pulses.forEach((animation, index) => {
-                const sign = index === 0 ? -1 : 1;
-                animation.effect.setKeyframes(underglowSamples.map(({ offset, radius, opacity, distance }) => {
-                    const center = track.origin + sign * track.travel * distance;
-                    const toEdge = index === 0 ? center : track.width - center;
-                    return { offset,
-                        transform: `translateX(${center - underglowRadius}px) scaleX(${radius / underglowRadius})`,
-                        opacity: opacity * Math.min(1, Math.max(0, (toEdge + radius * .5) / radius)),
-                    };
-                }));
-            });
+        if (slot.top !== top) {
+            layer.setAttribute(underglowSideAttribute, top ? "top" : "bottom");
         }
-        for (const animation of animations) animation.play();
+        if (slot.track !== track || slot.top !== top) {
+            layer.style.translate = `${track.x}px ${track.y + (top ? 3 : 4)}px`;
+            slot.top = top;
+        }
+        if (slot.track !== track) {
+            layer.style.width = `${track.keyWidth}px`;
+            layer.style.height = `${track.keyHeight}px`;
+            if (pulses) {
+                Object.assign(rail.style, { left: `${track.left}px`, right: "auto", width: `${track.width}px` });
+                track.frames ??= [-1, 1].map(direction =>
+                    underglowSamples.map(({ offset, radius, opacity, distance }) => {
+                        const center = track.origin + direction * track.travel * distance;
+                        const toEdge = direction < 0 ? center : track.width - center;
+                        return { offset,
+                            transform: `translateX(${center - underglowRadius}px) scaleX(${radius / underglowRadius})`,
+                            opacity: opacity * Math.min(1, Math.max(0, (toEdge + radius * .5) / radius)),
+                        };
+                    }));
+                pulses.forEach((animation, index) => animation.effect.setKeyframes(track.frames[index]));
+            }
+            slot.track = track;
+        }
+        for (const animation of animations) {
+            // Restart the warm slot in place so rapid presses keep its compositor layer.
+            animation.currentTime = 0;
+            animation.play();
+        }
     }
 
     function queueKeyEffect(component, target) {
@@ -1068,9 +1083,13 @@
             return field.selectionDirection === "backward" ? [text, end, start] : [text, start, end];
         }
         const plainText = field.textContent;
-        const text = field.childNodes.length === 1 && field.firstChild.nodeType === Node.TEXT_NODE
-            ? plainText : field.innerText;
+        const child = field.firstChild;
+        const singleTextNode = child?.nodeType === Node.TEXT_NODE && child === field.lastChild;
+        const text = singleTextNode ? plainText : field.innerText;
         const selection = field.ownerDocument.getSelection();
+        if (singleTextNode && selection?.anchorNode === child && selection.focusNode === child) {
+            return [text, selection.anchorOffset, selection.focusOffset];
+        }
         if (!field.contains(selection?.anchorNode) || !field.contains(selection?.focusNode) ||
             text !== plainText) return [text, text.length, text.length];
         const range = field.ownerDocument.createRange();
@@ -1222,11 +1241,11 @@
     }
 
     function updatePreviewToggle() {
-        const button = document.getElementById(toggleId);
+        if (!toolbarPreviewButton) return;
         const mayMirror = !previewDismissed && typeof externalPreview?.app === "number" &&
             !externalPreview.opening && !externalPreview.value;
         const pressed = !previewDismissed && !mayMirror;
-        setControl(button, mayMirror ? "external" : pressed ? "on" : "off",
+        setControl(toolbarPreviewButton, mayMirror ? "external" : pressed ? "on" : "off",
             mayMirror ? "Show new keys for this session. Use only in non-private fields." :
                 pressed ? "Hide typing preview" : "Show typing preview",
             pressed ? keyboardIcons.eye : keyboardIcons.eyeOff, pressed);
@@ -1300,6 +1319,8 @@
         toolbarRow?.remove();
         toolbarRow = undefined;
         toolbarRoot = undefined;
+        toolbarPreviewButton = undefined;
+        toolbarSplitButton = undefined;
     }
 
     function repositionAfterTransition(event) {
@@ -1347,7 +1368,7 @@
                     "background:transparent;width:auto;overflow:visible;";
             }
             if (typingPreview) {
-                row.appendChild(makeControl(toggleId, () => {
+                toolbarPreviewButton = makeControl(toggleId, () => {
                     const external = externalPreview;
                     if (!previewDismissed && typeof external?.app === "number" && !external.opening && !external.value &&
                         externalPreviewApp(external.manager) === external.app) {
@@ -1357,19 +1378,22 @@
                     } else {
                         previewDismissed = !previewDismissed;
                         resetInputTarget();
+                        trackSpaceGestures();
                     }
                     updatePreviewToggle();
                     showPreview();
-                }));
+                });
+                row.appendChild(toolbarPreviewButton);
             }
             if (canSplit) {
-                row.appendChild(makeControl(splitButtonId, () => {
+                toolbarSplitButton = makeControl(splitButtonId, () => {
                     if (!typingSettings.split_available || !keyboardComponent) return;
                     splitMode = !splitMode;
                     state(keyboardComponent).symbols = false;
                     clearSpaceGesture();
                     keyboardComponent.forceUpdate();
-                }));
+                });
+                row.appendChild(toolbarSplitButton);
             }
             host.appendChild(row);
             row.showPopover?.();
@@ -1380,9 +1404,8 @@
             queueControlsPosition();
             showPreview();
         }
-        if (typingPreview) updatePreviewToggle();
-        const splitButton = document.getElementById(splitButtonId);
-        setControl(splitButton, splitMode ? "split" : "full",
+        updatePreviewToggle();
+        setControl(toolbarSplitButton, splitMode ? "split" : "full",
             splitMode ? "Switch to full keyboard" : "Switch to split keyboard",
             splitMode ? keyboardIcons.full : keyboardIcons.split, splitMode);
         if (typingPreview && !typingTarget && !externalPreview) queuePreviewUpdate();
@@ -1567,14 +1590,15 @@
     }
 
     function resetOnOutsidePointer(event) {
-        if (!event.target?.closest?.(previewBoard) && !toolbarRow?.contains(event.target)) {
+        if (focusKeyboard?.isConnected && !focusKeyboard.contains(event.target) &&
+            !toolbarRow?.contains(event.target)) {
             refreshInputTarget();
         }
     }
 
     function noteKeyboardTouch(event) {
-        if (event.isTrusted && event.target?.closest?.(keyHitSelector) &&
-            toolbarRoot?.contains(event.target) && (event.pointerType === "touch" || event.type.startsWith("touch"))) {
+        if (event.isTrusted && (event.pointerType === "touch" || event.type.startsWith("touch")) &&
+            event.target?.closest?.(keyHitSelector) && toolbarRoot?.contains(event.target)) {
             lastKeyboardTouch = performance.now();
         }
     }
@@ -1692,6 +1716,29 @@
         if (event.type === "touchend" || event.type === "pointerup") {
             clearSpaceGesture();
             if (!gesture.axis) gesture.component.TypeKey(gesture.hit);
+        }
+    }
+
+    let spaceGestureKeyboard;
+    let spaceGestureListeners;
+
+    function trackSpaceGestures() {
+        // Only the visible keyboard's optional space gesture can cancel native touch events.
+        const keyboard = typingSettings.space_cursor_swipe && typingPreview && !previewDismissed
+            ? focusKeyboard : undefined;
+        if (spaceGestureKeyboard === keyboard) return;
+        spaceGestureListeners?.abort();
+        spaceGestureListeners = undefined;
+        spaceGestureKeyboard = keyboard;
+        clearSpaceGesture();
+        if (!keyboard) return;
+        spaceGestureListeners = new AbortController();
+        const options = { capture: true, passive: false, signal: spaceGestureListeners.signal };
+        keyboard.addEventListener("touchstart", startSpaceTouch, options);
+        keyboard.addEventListener("pointerdown", startSpacePointer, options);
+        for (const type of ["touchmove", "touchend", "touchcancel",
+            "pointermove", "pointerup", "pointercancel", "lostpointercapture"]) {
+            keyboard.addEventListener(type, updateSpaceGesture, options);
         }
     }
 
@@ -2119,7 +2166,7 @@
     }
 
     function attach() {
-        const root = document.querySelector(previewBoard);
+        const root = attachCandidate = document.querySelector(previewBoard);
         const fiberKey = root && Object.keys(root).find(key => key.startsWith("__reactFiber$"));
         for (let fiber = root?.[fiberKey]; fiber; fiber = fiber.return) {
             const component = fiber.stateNode;
@@ -2245,25 +2292,27 @@
             const refreshLayer = component => {
                 const layer = stateFor.get(component);
                 const keyboard = component.m_keyboardDiv;
-                if (keyboard?.matches(previewBoard)) trackKeyFocus(keyboard);
-                if (keyboard?.matches(board)) {
+                const preview = keyboard?.matches(previewBoard);
+                const qwerty = preview && keyboard.classList.contains("Layout_qwerty");
+                if (preview) trackKeyFocus(keyboard);
+                if (qwerty) {
                     keyboardComponent = component;
                     refreshKeyboardGraphics(keyboard, layer);
                 } else if (keyboardComponent === component) {
                     keyboardComponent = undefined;
                 }
-                if (keyboard?.matches(previewBoard)) {
+                if (preview) {
                     watchManager(component);
                     showControls(keyboard);
                 }
-                if (keyboard && layer?.rendered && keyboard.matches(board)) {
+                if (qwerty && layer?.rendered) {
                     if (keyboard.getAttribute(layoutAttribute) !== layer.rendered) {
                         keyboard.setAttribute(layoutAttribute, layer.rendered);
                     }
                 } else {
                     keyboard?.removeAttribute(layoutAttribute);
                 }
-                trackSpaceBands(keyboard?.matches(board) ? keyboard : undefined, layer);
+                trackSpaceBands(qwerty ? keyboard : undefined, layer);
                 if (keyboard && layer && (layer.ctrl || layer.alt || layer.marked)) {
                     keyboard.querySelector(`[data-key="${ctrl}"][data-key-row]`)?.toggleAttribute(heldAttribute, layer.ctrl);
                     keyboard.querySelector(`[data-key="${alt}"][data-key-row]`)?.toggleAttribute(heldAttribute, layer.alt);
@@ -2331,6 +2380,7 @@
             patch = { prototype, render, type, press, updateTouch, mount, update, unmount,
                 renderLayer, typeLayer, pressLayer, updateTouchLayer, mountLayer, updateLayer, unmountLayer, cancelRefresh };
             observer.disconnect();
+            attachCandidate = undefined;
             queueLayerRefresh(component);
             component.forceUpdate();
             return;
@@ -2346,6 +2396,7 @@
         "data-mk-cap-svg", "data-mk-dual-legend", "data-mk-shift-legend"];
     const trackedKeyAttributes = [capTouchedAttribute, capPressedAttribute, capToggledAttribute, ...legendAttributes];
     let focusKeyboard;
+    let keyboardTouchListeners;
     const focusObserver = new MutationObserver(records => {
         const keyboard = focusKeyboard;
         if (!keyboard) return;
@@ -2366,6 +2417,10 @@
                     moved ||= heldFocus !== target.classList.contains("gpfocus");
                 }
             } else if (target.matches?.(keyHitSelector)) {
+                // The press overlays are siblings of the cap. Only swapping the cap invalidates keyboard graphics.
+                const isCap = node => node.matches?.(keyCapSelector);
+                if (!Array.prototype.some.call(record.addedNodes, isCap) &&
+                    !Array.prototype.some.call(record.removedNodes, isCap)) continue;
                 const cap = target.querySelector(effectCapSelector);
                 updateCapStyle(target, cap);
                 if (cap) {
@@ -2414,14 +2469,22 @@
         for (const legend of cap.children) {
             const isShifted = legend.classList.contains(shiftedLegend);
             hasShifted ||= isShifted && legend.classList.contains(shiftActiveClass);
-            const images = [...legend.querySelectorAll(":scope > img[src]")].map(image => image.getAttribute("src").split("/").at(-1));
+            const images = [];
+            let directSvg = false;
+            let directImage = false;
+            for (const child of legend.children) {
+                if (child.localName === "svg") directSvg = true;
+                if (child.localName !== "img") continue;
+                directImage = true;
+                const src = child.getAttribute("src");
+                if (src !== null) images.push(src.slice(src.lastIndexOf("/") + 1));
+            }
             const names = images.join(" ");
             if (names && legend.getAttribute(glyph) !== names) legend.setAttribute(glyph, names);
             if (!names) legend.removeAttribute(glyph);
             if (legend.localName !== "span") continue;
-            const directSvg = !!legend.querySelector(":scope > svg");
             legend.toggleAttribute(svg, directSvg);
-            legend.toggleAttribute(art, !!legend.querySelector("svg, img"));
+            legend.toggleAttribute(art, directSvg || directImage || !!legend.querySelector("svg, img"));
             hasSvg ||= directSvg;
             hasDual ||= !legend.classList.contains(altGrLegend) && (isShifted || legend.classList.contains(inactiveLegend));
         }
@@ -2433,6 +2496,9 @@
     function trackKeyFocus(keyboard) {
         if (focusKeyboard === keyboard) return;
         focusObserver.disconnect();
+        keyboardTouchListeners?.abort();
+        keyboardTouchListeners = undefined;
+        lastKeyboardTouch = -Infinity;
         focusKeyboard?.removeAttribute(focusAttribute);
         focusKeyboard?.querySelectorAll(trackedKeyAttributes.map(attribute => `[${attribute}]`).join(",")).forEach(node => {
             for (const attribute of trackedKeyAttributes) node.removeAttribute(attribute);
@@ -2446,12 +2512,27 @@
             }
             focusObserver.observe(keyboard, { childList: true, attributes: true, attributeOldValue: true,
                 attributeFilter: ["class", "src"], subtree: true });
+            if (typingPreview) {
+                keyboardTouchListeners = new AbortController();
+                const options = { capture: true, passive: true, signal: keyboardTouchListeners.signal };
+                for (const type of ["pointerdown", "pointerup", "touchstart", "touchend"]) {
+                    keyboard.addEventListener(type, noteKeyboardTouch, options);
+                }
+            }
         }
+        trackSpaceGestures();
     }
 
     let attachFrame = 0;
-    const observer = new MutationObserver(() => {
-        if (!attachFrame) attachFrame = requestAnimationFrame(() => {
+    let attachCandidate;
+    const observer = new MutationObserver(records => {
+        if (attachFrame) return;
+        const lostCandidate = attachCandidate && !attachCandidate.isConnected;
+        const keyboardChanged = records.some(({ target, addedNodes }) =>
+            attachCandidate?.contains(target) ||
+            Array.prototype.some.call(addedNodes, node => node.matches?.(previewBoard) ||
+                node.querySelector?.(previewBoard)));
+        if (lostCandidate || keyboardChanged) attachFrame = requestAnimationFrame(() => {
             attachFrame = 0;
             attach();
         });
@@ -2467,7 +2548,7 @@
             cancelAnimationFrame(attachFrame);
             patch?.cancelRefresh();
             trackKeyFocus(undefined);
-            spaceTouchListeners.abort();
+            layoutListeners.abort();
             clearSpaceGesture();
             clearKeyEffects();
             trackSpaceBands(undefined);
@@ -2477,7 +2558,6 @@
             splitStyle.remove();
             document.querySelectorAll(`[${hideIcon}], [${splitIcon}]`).forEach(icon => icon.remove());
             applySplitGeometry(document.querySelector(board), null);
-            document.removeEventListener("pointerdown", resetOnOutsidePointer, true);
             unwatchManager();
             if (patch) {
                 const { prototype, render, type, press, updateTouch, mount, update, unmount,
@@ -2512,28 +2592,16 @@
         },
     };
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    reduceMotion.addEventListener("change", clearKeyEffects, { signal: spaceTouchListeners.signal });
-    window.addEventListener("resize", queueControlsPosition, { signal: spaceTouchListeners.signal });
+    reduceMotion.addEventListener("change", clearKeyEffects, { signal: layoutListeners.signal });
+    window.addEventListener("resize", queueControlsPosition, { signal: layoutListeners.signal });
     window.addEventListener("blur", () => {
         if (externalPreviewApp(managerPatch?.manager)) refreshInputTarget();
         else resetInputTarget();
-    }, { signal: spaceTouchListeners.signal });
-    window.addEventListener("focus", queuePreviewUpdate, { signal: spaceTouchListeners.signal });
+    }, { signal: layoutListeners.signal });
+    window.addEventListener("focus", queuePreviewUpdate, { signal: layoutListeners.signal });
     document.addEventListener("focusout", event => {
         if (!toolbarRoot?.contains(event.target) && !toolbarRow?.contains(event.target)) refreshInputTarget();
-    }, { capture: true, signal: spaceTouchListeners.signal });
-    document.addEventListener("pointerdown", resetOnOutsidePointer, true);
-    const previewTouchOptions = { capture: true, passive: true, signal: spaceTouchListeners.signal };
-    document.addEventListener("pointerdown", noteKeyboardTouch, previewTouchOptions);
-    document.addEventListener("pointerup", noteKeyboardTouch, previewTouchOptions);
-    document.addEventListener("touchstart", noteKeyboardTouch, previewTouchOptions);
-    document.addEventListener("touchend", noteKeyboardTouch, previewTouchOptions);
-    const spaceTouchOptions = { capture: true, passive: false, signal: spaceTouchListeners.signal };
-    document.addEventListener("touchstart", startSpaceTouch, spaceTouchOptions);
-    document.addEventListener("pointerdown", startSpacePointer, spaceTouchOptions);
-    for (const type of ["touchmove", "touchend", "touchcancel",
-        "pointermove", "pointerup", "pointercancel", "lostpointercapture"]) {
-        document.addEventListener(type, updateSpaceGesture, spaceTouchOptions);
-    }
+    }, { capture: true, signal: layoutListeners.signal });
+    document.addEventListener("pointerdown", resetOnOutsidePointer, { capture: true, signal: layoutListeners.signal });
     attach();
 })
