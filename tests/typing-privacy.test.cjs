@@ -9,25 +9,31 @@ const filename = join(__dirname, '../assets/reference-layout.js');
 const source = ts.createSourceFile(filename, readFileSync(filename, 'utf8'), ts.ScriptTarget.Latest);
 const declarations = source.statements[0].expression.expression.body.statements;
 const testDeclarations = new Set([
-    'typingTarget', 'managerPatch', 'previewInputTypes', 'privateAutocomplete', 'typed',
+    'typingTarget', 'typingTargetProps', 'typingTargetListeners', 'managerPatch', 'previewInputTypes', 'privateAutocomplete', 'typed',
     'selectionAnchor', 'previewCaret', 'segmentedText', 'caretStops', 'lastCommitted',
     'firstSpaceAt', 'capitalizeNext', 'previewGraphemes', 'publicTextEditor',
     'syncTypingTarget', 'resetInputTarget', 'resetTyping', 'resetPreview', 'watchManager',
-    'previewRange', 'replacePreviewText', 'trackKey', 'isQwerty',
+    'readPreviewField', 'isQwerty', 'smartTypingEnabled', 'privateInputHint', 'privateKeyboardProps',
+    'externalPreviewApp', 'mirrorExternalKey', 'lastKeyboardTouch',
 ]);
 const hook = declarations.filter(node => testDeclarations.has(node.name?.text ??
     node.declarationList?.declarations[0]?.name.text)).map(node => node.getText(source)).join('\n');
 
-function textEditor(type = 'text', autocomplete = '') {
+function textEditor(type = 'text', autocomplete = '', text) {
     return {
         localName: 'input', type, isConnected: true, style: {},
         getAttribute: name => name === 'autocomplete' ? autocomplete : null,
-        get value() { assert.fail('Typing preview must not read the editor value'); },
+        addEventListener() {},
+        get value() {
+            if (text === undefined) assert.fail('Typing preview must not read this editor value');
+            return text;
+        },
     };
 }
 
-function setup(field, props) {
+function setup(field, props, previewStrip = null) {
     const sent = [];
+    const previewRequests = [];
     let smartCount = 0;
     const manager = {
         m_ownerWindow: { document: { activeElement: field } },
@@ -36,25 +42,38 @@ function setup(field, props) {
     };
     const sandbox = {
         typingPreview: true,
+        previewDismissed: false,
+        externalPreview: undefined,
+        performance: { now: () => 100 },
+        AbortController,
         typingSettings: { sentence_capitalization: true },
+        previewId: 'masterkeyboard-typing-preview',
+        document: { getElementById: () => previewStrip },
         state: () => ({}),
         clearSpaceGesture() {},
-        removePreview() {},
+        removePreview() { previewStrip?.remove(); },
+        stopExternalPreview() {},
         queuePreviewUpdate() {},
+        requestExternalPreview(delay, edited) { previewRequests.push({ delay, edited, sent: sent.slice() }); },
         unwatchManager() {},
         typeText(key, shift, send) {
             smartCount++;
             return send(key, shift);
         },
     };
-    const { watchManager, preview } = runInNewContext(
-        `${hook}\n({watchManager, preview: () => typed})`, sandbox,
+    const { watchManager, snapshot, resetInputTarget, externalPreviewApp, mirrorExternalKey, markTouch } = runInNewContext(
+        `${hook}\n({watchManager, resetInputTarget, externalPreviewApp, mirrorExternalKey, markTouch: () => {lastKeyboardTouch = 100}, snapshot: manager => {
+            const field = syncTypingTarget(manager);
+            return field ? readPreviewField(field) : null;
+        }})`, sandbox,
     );
     watchManager({
         props: { VirtualKeyboardManager: manager }, m_keyboardDiv: { isConnected: true },
         state: { standardLayout: { name: 'qwerty' }, layoutState: 0 },
     });
-    return { manager, sent, preview, smartCount: () => smartCount };
+    return { manager, sent, preview: () => snapshot(manager), resetInputTarget, externalPreviewApp, mirrorExternalKey,
+        smartCount: () => smartCount, previewRequests, markTouch,
+        connectExternalPreview(app) { sandbox.externalPreview = { manager, app }; } };
 }
 
 const validProps = { BIsElementValidForInput: () => true };
@@ -65,7 +84,7 @@ test('unknown external targets forward raw keys and paste without storing previe
         keyboard.manager.HandleVirtualKeyDown('a', false);
         keyboard.manager.HandleVirtualKeyDown('VKPaste', false);
         assert.deepEqual(keyboard.sent, ['a', 'VKPaste']);
-        assert.equal(keyboard.preview(), '');
+        assert.equal(keyboard.preview(), null);
         assert.equal(keyboard.smartCount(), 0);
     }
 });
@@ -73,25 +92,184 @@ test('unknown external targets forward raw keys and paste without storing previe
 test('password, one-time code and masked fields use native input without preview or smart typing', () => {
     const maskedField = textEditor();
     maskedField.style.webkitTextSecurity = 'disc';
-    for (const field of [textEditor('password'), textEditor('text', 'section-login one-time-code'), maskedField]) {
+    const stylesheetMaskedField = textEditor();
+    stylesheetMaskedField.ownerDocument = {
+        defaultView: { getComputedStyle: () => ({ webkitTextSecurity: 'disc' }) },
+    };
+    for (const field of [
+        textEditor('password'), textEditor('text', 'section-login one-time-code'), maskedField, stylesheetMaskedField,
+    ]) {
         const keyboard = setup(field, validProps);
         keyboard.manager.HandleVirtualKeyDown('a', false);
         assert.deepEqual(keyboard.sent, ['a']);
-        assert.equal(keyboard.preview(), '');
+        assert.equal(keyboard.preview(), null);
         assert.equal(keyboard.smartCount(), 0);
     }
 });
 
-test('public fields retain preview and clear old text on destination changes', () => {
-    const keyboard = setup(textEditor(), validProps);
+test('public fields provide existing text and selection before typing and follow destination changes', () => {
+    const field = textEditor('text', '', 'existing text');
+    Object.assign(field, { selectionStart: 1, selectionEnd: 8, selectionDirection: 'backward' });
+    const keyboard = setup(field, validProps);
+    assert.deepEqual(Array.from(keyboard.preview()), ['existing text', 8, 1]);
     keyboard.manager.HandleVirtualKeyDown('a', false);
-    assert.equal(keyboard.preview(), 'a');
-    keyboard.manager.m_ownerWindow.document.activeElement = textEditor('search');
+    keyboard.manager.m_ownerWindow.document.activeElement = textEditor('search', '', 'previous search');
+    assert.deepEqual(Array.from(keyboard.preview()), ['previous search', 15, 15]);
     keyboard.manager.HandleVirtualKeyDown('b', false);
-    assert.equal(keyboard.preview(), 'b');
     keyboard.manager.m_ActiveElementProps = null;
     keyboard.manager.HandleVirtualKeyDown('c', false);
-    assert.equal(keyboard.preview(), '');
+    assert.equal(keyboard.preview(), null);
     assert.equal(keyboard.smartCount(), 2);
     assert.deepEqual(keyboard.sent, ['a', 'b', 'c']);
+});
+
+test('Steam inline keyboard can use the active native focus tree when document focus is virtual', () => {
+    const keyboard = setup(null, null);
+    const owner = keyboard.manager.m_ownerWindow;
+    const field = textEditor('text', '', 'already here');
+    const tree = {
+        Window: owner,
+        BIsActiveFocus: () => true,
+        BUseVirtualFocus: () => false,
+        GetLastFocusedNode: () => ({ Element: field }),
+    };
+    const instance = {
+        BrowserWindow: owner,
+        BRouteMatch: () => false,
+        GetFocusNavContext: () => ({ m_LastActiveFocusNavTree: tree }),
+    };
+    keyboard.manager.m_Instance = instance;
+    keyboard.manager.IsShowingVirtualKeyboard = { Value: true };
+    assert.deepEqual(Array.from(keyboard.preview()), ['already here', 12, 12]);
+    tree.BUseVirtualFocus = () => true;
+    assert.equal(keyboard.preview(), null);
+    tree.BUseVirtualFocus = () => false;
+    tree.Window = {};
+    assert.equal(keyboard.preview(), null);
+    tree.Window = owner;
+    keyboard.manager.m_ActiveElementProps = { BIsElementValidForInput: () => false };
+    assert.equal(keyboard.preview(), null);
+    keyboard.manager.m_ActiveElementProps = null;
+    instance.BRouteMatch = route => route === '/keyboard';
+    assert.equal(keyboard.preview(), null);
+});
+
+test('focus loss removes the preview box without leaving a status message', () => {
+    let visible = true;
+    const strip = { remove: () => { visible = false; } };
+    const keyboard = setup(textEditor('text', '', 'existing text'), validProps, strip);
+    keyboard.preview();
+    keyboard.manager.HandleVirtualKeyDown('a', false);
+    visible = true;
+    keyboard.resetInputTarget();
+    assert.equal(visible, false);
+});
+
+test('external compatibility tracks only new keys and rejects explicitly sensitive destinations', () => {
+    const keyboard = setup(null, {});
+    keyboard.manager.m_Instance = { MainRunningAppID: 23, BRouteMatch: route => route === '/keyboard' };
+    assert.equal(keyboard.externalPreviewApp(keyboard.manager), 23);
+    keyboard.manager.m_ActiveElementProps = { isPassword: true };
+    assert.equal(keyboard.externalPreviewApp(keyboard.manager), 0);
+    keyboard.manager.m_ActiveElementProps = { fieldType: 'one-time-code' };
+    assert.equal(keyboard.externalPreviewApp(keyboard.manager), 0);
+    keyboard.manager.m_Instance.BRouteMatch = route => route === '/externalweb';
+    keyboard.manager.m_ActiveElementProps = { onTextEntered() {} };
+    assert.equal(keyboard.externalPreviewApp(keyboard.manager), 'steam-web');
+
+    const session = { value: { text: '', anchor: 0, caret: 0 } };
+    for (const key of ['a', '👍', 'Backspace', 'b', 'ArrowLeft', 'c']) keyboard.mirrorExternalKey(session, key);
+    assert.deepEqual({ ...session.value }, { text: 'acb', anchor: 2, caret: 2 });
+    keyboard.mirrorExternalKey(session, 'VKPaste');
+    assert.deepEqual({ ...session.value }, { text: '', anchor: 0, caret: 0 });
+});
+
+test('a touch key forwards to Steam before requesting a next-frame external preview', () => {
+    const keyboard = setup(null, {});
+    keyboard.manager.m_Instance = { MainRunningAppID: 23, BRouteMatch: route => route === '/keyboard' };
+    keyboard.connectExternalPreview(23);
+    keyboard.markTouch();
+    keyboard.manager.HandleVirtualKeyDown('a', false);
+    keyboard.manager.HandleVirtualKeyDown('b', false);
+    assert.deepEqual(keyboard.previewRequests, [
+        { delay: 16, edited: true, sent: ['a'] },
+        { delay: undefined, edited: true, sent: ['a', 'b'] },
+    ]);
+});
+
+test('touch snapshots coalesce and stale reads do not update a newer edit or field', async () => {
+    const names = new Set(['requestExternalPreview', 'stopExternalPreview', 'externalPreviewInFlight', 'lastExternalPreviewRead']);
+    const scheduler = declarations.filter(node => names.has(node.name?.text ??
+        node.declarationList?.declarations[0]?.name.text)).map(node => node.getText(source)).join('\n');
+    let time = 0;
+    let nextTimer = 0;
+    const timers = new Map();
+    const reads = [];
+    let paints = 0;
+    const sandbox = {
+        externalPreview: undefined,
+        toolbarRow: { isConnected: true },
+        performance: { now: () => time },
+        setTimeout(fn, delay) { timers.set(++nextTimer, { fn, at: time + delay }); return nextTimer; },
+        clearTimeout(id) { timers.delete(id); },
+        previewShown: () => true,
+        externalPreviewApp: manager => manager.app,
+        queuePreviewUpdate() { paints++; },
+        updatePreviewToggle() {},
+    };
+    const api = runInNewContext(`${scheduler}\n({requestExternalPreview,stopExternalPreview})`, sandbox);
+    const newState = app => ({ app, manager: { app }, retryAfter: 0, editRevision: 0, opening: true,
+        read: () => new Promise(resolve => reads.push({ resolve, time })) });
+    function advance(until) {
+        for (;;) {
+            const next = Array.from(timers).sort((a, b) => a[1].at - b[1].at)[0];
+            if (!next || next[1].at > until) break;
+            timers.delete(next[0]);
+            time = next[1].at;
+            next[1].fn();
+        }
+        time = until;
+    }
+    const flush = () => new Promise(setImmediate);
+    const first = sandbox.externalPreview = newState(23);
+    api.requestExternalPreview(16, true);
+    advance(16);
+    assert.equal(reads.length, 1);
+    advance(31);
+    api.requestExternalPreview(16, true);
+    api.requestExternalPreview(16, true);
+    reads[0].resolve({ text: 'stale edit', anchor: 10, caret: 10 });
+    await flush();
+    assert.equal(paints, 0);
+    advance(106);
+    assert.equal(reads.length, 2);
+
+    api.stopExternalPreview();
+    const second = sandbox.externalPreview = newState(42);
+    api.requestExternalPreview(0);
+    advance(130);
+    assert.equal(reads.length, 2);
+    reads[1].resolve({ text: 'previous field', anchor: 0, caret: 0 });
+    await flush();
+    assert.equal(first.value, undefined);
+    assert.equal(paints, 0);
+    advance(196);
+    assert.equal(reads.length, 3);
+    reads[2].resolve({ text: 'current field', anchor: 0, caret: 0 });
+    await flush();
+    assert.equal(second.value.text, 'current field');
+    assert.equal(paints, 1);
+    advance(700);
+    assert.deepEqual(reads.map(read => read.time), [16, 106, 196]);
+
+    api.requestExternalPreview(16, true);
+    advance(716);
+    reads[3].resolve({ text: 'current field', anchor: 0, caret: 0 });
+    await flush();
+    advance(836);
+    reads[4].resolve({ text: 'updated after touch', anchor: 19, caret: 19 });
+    await flush();
+    advance(1500);
+    assert.deepEqual(reads.map(read => read.time), [16, 106, 196, 716, 836]);
+    assert.equal(second.value.text, 'updated after touch');
 });

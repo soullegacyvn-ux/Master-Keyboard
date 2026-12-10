@@ -11,6 +11,7 @@
     globalThis[hook]?.restore();
 
     const board = '[role="grid"].DefaultTheme.Layout_qwerty';
+    const previewBoard = '[role="grid"].DefaultTheme[class*="Layout_"]';
     const layerToggle = "MasterkeyboardFn";
     const layerReturn = "MasterkeyboardABC";
     const symbolToggle = "MasterkeyboardSplitSymbols";
@@ -529,8 +530,7 @@
     const spaceTouchListeners = new AbortController();
     let spaceGesture;
 
-    // Typing preview: a strip above the keyboard that mirrors what was typed since
-    // the keyboard opened, so the text stays readable when the keyboard covers the field.
+    // Show the current text above the keyboard when it covers the field.
     const previewId = "masterkeyboard-typing-preview";
     let typed = "";
     let selectionAnchor = null;
@@ -543,6 +543,13 @@
     let caretStops = [0];
     let managerPatch;
     let typingTarget = null;
+    let typingTargetProps;
+    let typingTargetListeners;
+    let externalPreview;
+    let externalPreviewInFlight = false;
+    let lastExternalPreviewRead = -Infinity;
+    let lastKeyboardTouch = -Infinity;
+    let renderedPreview;
     const typingSettings = {
         shift_double_tap_lock: settings.shift_double_tap_lock !== false,
         double_space_period: settings.double_space_period !== false,
@@ -991,22 +998,42 @@
 
     const previewInputTypes = new Set(["text", "search", "email", "url", "tel"]);
     const privateAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[\w-]+)(?=\s|$)/i;
+    const privateInputHint = /passw|passcode|one.time.code|security.code|\botp\b|masked|sensitive|credit.card/i;
+
+    function privateKeyboardProps(props) {
+        return Object.entries(props ?? {}).some(([name, value]) =>
+            (privateInputHint.test(name) && value && typeof value !== "function") ||
+            (typeof value === "string" && privateInputHint.test(value)));
+    }
 
     function publicTextEditor(manager) {
         try {
             const props = manager?.m_ActiveElementProps;
-            if (typeof props?.BIsElementValidForInput !== "function" || !props.BIsElementValidForInput()) return null;
-            let field = manager.m_ownerWindow?.document?.activeElement;
+            const validate = props?.BIsElementValidForInput;
+            const owner = manager?.m_ownerWindow;
+            if (!owner || (typeof validate === "function" && !validate.call(props))) return null;
+            const instance = manager.m_Instance;
+            if (instance?.BRouteMatch?.("/gameapiosk")) return null;
+            const localInline = instance?.BrowserWindow === owner && !instance.BRouteMatch?.("/keyboard") &&
+                manager.IsShowingVirtualKeyboard?.Value === true;
+            if (typeof validate !== "function" && !localInline) return null;
+            let field = owner.document?.activeElement;
+            if (localInline && (!field || field === owner.document.body)) {
+                const tree = instance.GetFocusNavContext?.()?.m_LastActiveFocusNavTree;
+                if (tree?.Window === owner && tree.BIsActiveFocus?.() && tree.BUseVirtualFocus?.() === false) {
+                    field = tree.GetLastFocusedNode?.()?.Element;
+                }
+            }
             while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
-            if (!field?.isConnected || field.disabled || field.readOnly) return null;
+            if (!field?.isConnected || field.ownerDocument && field.ownerDocument !== owner.document ||
+                field.disabled || field.readOnly) return null;
             const textEditor = field.localName === "input" ? previewInputTypes.has(field.type) :
                 field.localName === "textarea" || field.isContentEditable;
             if (!textEditor || privateAutocomplete.test(field.getAttribute("autocomplete") ?? "")) return null;
-            const textSecurity = field.style?.webkitTextSecurity;
+            const textSecurity = field.ownerDocument?.defaultView?.getComputedStyle(field).webkitTextSecurity ??
+                field.style?.webkitTextSecurity;
             if (textSecurity && textSecurity !== "none") return null;
-            const privateTarget = Object.entries(props).some(([name, value]) =>
-                (/passw/i.test(name) && value) || (typeof value === "string" && /passw/i.test(value)));
-            return privateTarget ? null : field;
+            return privateKeyboardProps(props) ? null : field;
         } catch {
             return null;
         }
@@ -1017,17 +1044,204 @@
         if (target !== typingTarget) {
             resetInputTarget();
             typingTarget = target;
+            if (target && typingPreview && !previewDismissed) {
+                typingTargetListeners = new AbortController();
+                const options = { signal: typingTargetListeners.signal };
+                target.addEventListener("input", queuePreviewUpdate, options);
+                target.addEventListener("select", queuePreviewUpdate, options);
+                target.addEventListener("selectionchange", queuePreviewUpdate, options);
+                target.addEventListener("blur", resetInputTarget, options);
+                if (target.isContentEditable) {
+                    target.ownerDocument.addEventListener("selectionchange", queuePreviewUpdate, options);
+                }
+            }
         }
+        typingTargetProps = target ? manager.m_ActiveElementProps : undefined;
         return target;
+    }
+
+    function readPreviewField(field) {
+        if (!field.isContentEditable) {
+            const text = field.value;
+            const start = field.selectionStart ?? text.length;
+            const end = field.selectionEnd ?? start;
+            return field.selectionDirection === "backward" ? [text, end, start] : [text, start, end];
+        }
+        const plainText = field.textContent;
+        const text = field.childNodes.length === 1 && field.firstChild.nodeType === Node.TEXT_NODE
+            ? plainText : field.innerText;
+        const selection = field.ownerDocument.getSelection();
+        if (!field.contains(selection?.anchorNode) || !field.contains(selection?.focusNode) ||
+            text !== plainText) return [text, text.length, text.length];
+        const range = field.ownerDocument.createRange();
+        const offset = (node, position) => {
+            range.selectNodeContents(field);
+            range.setEnd(node, position);
+            return range.toString().length;
+        };
+        if (selection.isCollapsed) {
+            const caret = offset(selection.focusNode, selection.focusOffset);
+            return [text, caret, caret];
+        }
+        return [text, offset(selection.anchorNode, selection.anchorOffset), offset(selection.focusNode, selection.focusOffset)];
     }
 
     const toggleId = "masterkeyboard-typing-preview-toggle";
 
-    function removePreview() {
+    function externalPreviewApp(manager) {
+        const instance = manager?.m_Instance;
+        const props = manager?.m_ActiveElementProps;
+        if ((instance?.BRouteMatch?.("/externalweb") || instance?.BRouteMatch?.("/steamweb") || instance?.BRouteMatch?.("/store")) &&
+            typeof props?.BIsElementValidForInput !== "function" && typeof props?.onTextEntered === "function" &&
+            !privateKeyboardProps(props)) {
+            return "steam-web";
+        }
+        if (instance?.BRouteMatch?.("/keyboard") && typeof props?.BIsElementValidForInput !== "function" &&
+            !privateKeyboardProps(props)) {
+            return instance.MainRunningAppID >>> 0;
+        }
+        return 0;
+    }
+
+    function stopExternalPreview() {
+        if (externalPreview) clearTimeout(externalPreview.timer);
+        externalPreview = undefined;
+    }
+
+    function requestExternalPreview(delay = 95, edited = false) {
+        const state = externalPreview;
+        if (!state || !state.read || state.mirroring || performance.now() < state.retryAfter) return;
+        if (edited) {
+            state.editRevision++;
+            state.verifyTouchEdit = delay === 16;
+        }
+        const now = performance.now();
+        if (!state.pending) state.pendingSince = now;
+        state.pending = true;
+        state.delay = delay;
+        if (externalPreviewInFlight) return;
+        clearTimeout(state.timer);
+        const active = () => externalPreview === state && toolbarRow?.isConnected && previewShown() &&
+            !state.mirroring && externalPreviewApp(state.manager) === state.app;
+        const wait = Math.max(0, lastExternalPreviewRead + 90 - now,
+            Math.min(delay, state.pendingSince + 220 - now));
+        state.timer = setTimeout(async () => {
+            state.timer = 0;
+            if (!active()) return;
+            if (externalPreviewInFlight) return;
+            state.pending = false;
+            externalPreviewInFlight = true;
+            lastExternalPreviewRead = performance.now();
+            const revision = state.editRevision;
+            let value = null;
+            let deadline;
+            try {
+                value = await Promise.race([
+                    state.read("__MK_BACKEND_NAME__", state.app === "steam-web"
+                        ? "get_steam_web_preview" : "get_gamescope_external_preview"),
+                    new Promise(resolve => { deadline = setTimeout(() => resolve(null), 900); }),
+                ]);
+            } catch {
+                // The optional provider can exit while the keyboard is open.
+            } finally {
+                clearTimeout(deadline);
+                externalPreviewInFlight = false;
+            }
+            if (active()) {
+                const current = state.editRevision === revision;
+                const changed = value?.text !== state.value?.text || value?.anchor !== state.value?.anchor ||
+                    value?.caret !== state.value?.caret;
+                // Keep an in-flight snapshot from replacing a newer edit. An unavailable field clears immediately.
+                if ((!value || current) && changed) {
+                    state.value = value;
+                    queuePreviewUpdate();
+                }
+                // The first read can precede overlay focus. Retry once during opening.
+                const retry = !value && state.opening;
+                // A fast touch read may also beat the app's delivery of the dispatched key.
+                const recheckTouch = value && current && !changed && state.verifyTouchEdit && !state.pending;
+                if (current) state.verifyTouchEdit = false;
+                if (!value || current) state.opening = false;
+                state.retryAfter = value || retry ? 0 : performance.now() + 600;
+                updatePreviewToggle();
+                if (retry && !state.pending) requestExternalPreview(180);
+                if (recheckTouch) requestExternalPreview(120);
+            }
+            const next = externalPreview;
+            if (next?.pending && !next.timer) requestExternalPreview(next.delay);
+        }, wait);
+    }
+
+    function externalPreviewFor(manager, app) {
+        const backend = sharedWindow().DeckyBackend;
+        if (!app) {
+            stopExternalPreview();
+            return null;
+        }
+        if (externalPreview?.manager !== manager || externalPreview.app !== app) {
+            stopExternalPreview();
+            externalPreview = { manager, app, value: null, timer: 0, editRevision: 0, pending: false,
+                opening: typeof backend?.callable === "function", retryAfter: 0,
+                read: backend?.callable?.("loader/call_plugin_method"), mirroring: false };
+            if (externalPreview.opening) requestExternalPreview(0);
+        }
+        const value = externalPreview.value;
+        return value ? [value.text, value.anchor, value.caret] : null;
+    }
+
+    function mirrorExternalKey(state, key) {
+        if (typeof key !== "string") return;
+        let { text, anchor, caret } = state.value;
+        const start = Math.min(anchor, caret);
+        const end = Math.max(anchor, caret);
+        if (key === "ArrowLeft" || key === "ArrowRight") {
+            const left = key === "ArrowLeft";
+            const previous = left ? caret - 1 : caret;
+            const segment = previewGraphemes.segment(text).containing(previous);
+            caret = start !== end ? left ? start : end : segment ?
+                (left ? segment.index : segment.index + segment.segment.length) : caret;
+        } else if (key === "Backspace" || key === "Delete") {
+            const left = key === "Backspace";
+            const segment = start === end ? previewGraphemes.segment(text).containing(left ? start - 1 : start) : null;
+            caret = left && segment ? segment.index : start;
+            const endOfDeletion = !left && segment ? segment.index + segment.segment.length : end;
+            text = text.slice(0, caret) + text.slice(endOfDeletion);
+        } else if (["VKPaste", "ArrowUp", "ArrowDown", "Home", "End"].includes(key)) {
+            // The buffer has no way to tell where the external app moved the cursor.
+            text = "";
+            caret = 0;
+        } else if (key.length && String.fromCodePoint(key.codePointAt(0)) === key && !/[\u0000-\u001f\u007f]/.test(key)) {
+            text = text.slice(0, start) + key + text.slice(end);
+            caret = start + key.length;
+        } else {
+            return;
+        }
+        const trim = Math.max(0, caret - 400);
+        state.value = { text: text.slice(trim, trim + 800), anchor: caret - trim, caret: caret - trim };
+        queuePreviewUpdate();
+    }
+
+    function updatePreviewToggle() {
+        const button = document.getElementById(toggleId);
+        const mayMirror = !previewDismissed && typeof externalPreview?.app === "number" &&
+            !externalPreview.opening && !externalPreview.value;
+        const pressed = !previewDismissed && !mayMirror;
+        setControl(button, mayMirror ? "external" : pressed ? "on" : "off",
+            mayMirror ? "Show new keys for this session. Use only in non-private fields." :
+                pressed ? "Hide typing preview" : "Show typing preview",
+            pressed ? keyboardIcons.eye : keyboardIcons.eyeOff, pressed);
+    }
+
+    function cancelPreviewFrames() {
         cancelAnimationFrame(previewUpdateFrame);
         previewUpdateFrame = 0;
         cancelAnimationFrame(revealCaretFrame);
         revealCaretFrame = 0;
+    }
+
+    function removePreview() {
+        cancelPreviewFrames();
+        renderedPreview = undefined;
         document.getElementById(previewId)?.remove();
     }
 
@@ -1079,6 +1293,7 @@
 
     function removeControls() {
         controlsResize.disconnect();
+        stopExternalPreview();
         cancelAnimationFrame(controlsFrame);
         controlsFrame = 0;
         toolbarRow?.parentElement?.removeEventListener("transitionend", repositionAfterTransition);
@@ -1110,9 +1325,9 @@
         });
     }
 
-    function showControls(root = document.querySelector(board)) {
+    function showControls(root = document.querySelector(previewBoard)) {
         const host = root?.parentElement;
-        const canSplit = typingSettings.split_available && keyboardComponent;
+        const canSplit = typingSettings.split_available && root?.matches(board) && keyboardComponent;
         if (!host || (!typingPreview && !canSplit)) {
             removeControls();
             return;
@@ -1133,8 +1348,17 @@
             }
             if (typingPreview) {
                 row.appendChild(makeControl(toggleId, () => {
-                    previewDismissed = !previewDismissed;
-                    showControls();
+                    const external = externalPreview;
+                    if (!previewDismissed && typeof external?.app === "number" && !external.opening && !external.value &&
+                        externalPreviewApp(external.manager) === external.app) {
+                        external.mirroring = true;
+                        external.value = { text: "", anchor: 0, caret: 0 };
+                        clearTimeout(external.timer);
+                    } else {
+                        previewDismissed = !previewDismissed;
+                        resetInputTarget();
+                    }
+                    updatePreviewToggle();
                     showPreview();
                 }));
             }
@@ -1154,30 +1378,49 @@
             controlsResize.observe(root);
             host.addEventListener("transitionend", repositionAfterTransition);
             queueControlsPosition();
+            showPreview();
         }
-        const previewButton = document.getElementById(toggleId);
-        if (previewButton) {
-            setControl(previewButton, previewDismissed ? "off" : "on",
-                previewDismissed ? "Show typing preview" : "Hide typing preview",
-                previewDismissed ? keyboardIcons.eyeOff : keyboardIcons.eye, !previewDismissed);
-        }
+        if (typingPreview) updatePreviewToggle();
         const splitButton = document.getElementById(splitButtonId);
         setControl(splitButton, splitMode ? "split" : "full",
             splitMode ? "Switch to full keyboard" : "Switch to split keyboard",
             splitMode ? keyboardIcons.full : keyboardIcons.split, splitMode);
+        if (typingPreview && !typingTarget && !externalPreview) queuePreviewUpdate();
         return row;
     }
 
     function showPreview() {
         cancelAnimationFrame(previewUpdateFrame);
         previewUpdateFrame = 0;
-        if (!syncTypingTarget(managerPatch?.manager)) return;
-        const host = toolbarRow?.isConnected ? toolbarRow : showControls();
-        if (!host || (!typed && previewCaret === null) || previewDismissed) {
+        const host = toolbarRow?.isConnected ? toolbarRow : null;
+        if (!previewShown()) {
+            stopExternalPreview();
             removePreview();
             return;
         }
-        let strip = document.getElementById(previewId);
+        const manager = managerPatch?.manager;
+        const target = syncTypingTarget(manager);
+        const app = target ? 0 : externalPreviewApp(manager);
+        if (target) stopExternalPreview();
+        const snapshot = target ? readPreviewField(target) : externalPreviewFor(manager, app);
+        updatePreviewToggle();
+        if (snapshot) {
+            const [text, anchor, caret] = snapshot;
+            typed = text;
+            selectionAnchor = anchor === caret ? null : anchor;
+            previewCaret = text ? caret : null;
+        } else {
+            typed = "";
+            selectionAnchor = null;
+            previewCaret = null;
+        }
+        if (!typed) {
+            removePreview();
+            return;
+        }
+        let strip = renderedPreview?.strip ?? document.getElementById(previewId);
+        if (strip === renderedPreview?.strip && strip?.parentElement === host && renderedPreview.text === typed &&
+            renderedPreview.anchor === selectionAnchor && renderedPreview.caret === previewCaret) return;
         if (!strip || strip.parentElement !== host) {
             strip?.remove();
             strip = document.createElement("div");
@@ -1185,7 +1428,7 @@
             strip.setAttribute("aria-hidden", "true");
             strip.style.cssText = "position:absolute;left:50%;transform:translateX(-50%);z-index:5;" +
                 "box-sizing:border-box;max-width:min(calc(100% - 280px),960px);" +
-                "overflow:hidden;padding:7px 14px;border-radius:10px;border:1px solid #ffffff2e;" +
+                "contain:layout paint;overflow:hidden;padding:7px 14px;border-radius:10px;border:1px solid #ffffff2e;" +
                 "background:#101216f0;color:#f3f5f8;font:600 16px/1.3 system-ui,sans-serif;" +
                 "white-space:pre;pointer-events:auto;";
             const caret = document.createElement("span");
@@ -1202,21 +1445,25 @@
             shield(strip, () => {});
             host.appendChild(strip);
         }
+        const previous = renderedPreview?.strip === strip ? renderedPreview : null;
+        const caret = previous?.caretNode ?? strip.querySelector("[data-mk-preview-caret]");
+        const mark = previous?.selectionNode ?? strip.querySelector("mark");
+        renderedPreview = { strip, caretNode: caret, selectionNode: mark, text: typed,
+            anchor: selectionAnchor, caret: previewCaret };
         const offset = previewCaret ?? typed.length;
         const start = Math.max(0, Math.min(offset - 200, typed.length - 400));
         const limit = start + 400;
         const [selectionStart, selectionEnd] = previewRange();
         const low = Math.max(start, selectionStart);
         const high = Math.min(limit, selectionEnd);
-        const caret = strip.querySelector("[data-mk-preview-caret]");
-        const mark = strip.querySelector("mark");
         const parts = [
             [strip.firstChild, typed.slice(start, low)],
             [mark.firstChild, typed.slice(low, high)],
             [strip.lastChild, typed.slice(high, limit)],
         ];
         for (const [node, text] of parts) {
-            if (node.data !== text) node.data = text;
+            const line = text.replaceAll("\n", "↵");
+            if (node.data !== line) node.data = line;
         }
         const afterCaret = offset === selectionStart ? mark : strip.lastChild;
         if (caret.nextSibling !== afterCaret) strip.insertBefore(caret, afterCaret);
@@ -1232,11 +1479,20 @@
         }
     }
 
+    function previewShown() {
+        return typingPreview && !previewDismissed && toolbarRow?.isConnected;
+    }
+
+    function smartTypingEnabled() {
+        return typingSettings.double_space_period || typingSettings.sentence_capitalization;
+    }
+
     function queuePreviewUpdate() {
-        if (!previewUpdateFrame) {
+        if (!previewUpdateFrame && (previewShown() || (managerPatch && smartTypingEnabled()))) {
             previewUpdateFrame = requestAnimationFrame(() => {
                 previewUpdateFrame = 0;
-                showPreview();
+                if (previewShown()) showPreview();
+                else if (managerPatch && smartTypingEnabled()) syncTypingTarget(managerPatch.manager);
             });
         }
     }
@@ -1310,74 +1566,17 @@
         }
     }
 
-    function replacePreviewText(before, after) {
-        typed = before + after;
-        selectionAnchor = null;
-        previewCaret = after ? before.length : null;
-        queuePreviewUpdate();
-    }
-
-    function trackKey(key, shift) {
-        if (typeof key !== "string") {
-            if (typed) resetPreview();
-            return;
-        }
-        if (["VKClose", "VKDone", "VKPaste", "ArrowUp", "ArrowDown"].includes(key)) {
-            resetPreview();
-            return;
-        }
-        if (key === "ArrowLeft" || key === "ArrowRight") {
-            movePreviewCaret(key === "ArrowLeft" ? -1 : 1);
-            return;
-        }
-        const [low, high] = previewRange();
-        let before = typed.slice(0, low);
-        const after = typed.slice(high);
-        if (key === "Backspace" || key === "Delete") {
-            if (low === high) {
-                if (key === "Backspace") {
-                    before = before.slice(0, previewGraphemes.segment(before).containing(before.length - 1)?.index ?? 0);
-                } else {
-                    const next = previewGraphemes.segment(after).containing(0);
-                    replacePreviewText(before, after.slice(next?.segment.length ?? 0));
-                    return;
-                }
-            }
-        } else if (key === "Enter") {
-            if (!shift) {
-                resetPreview();
-                return;
-            }
-            before += "\u23CE";
-        } else if (key === "Tab") {
-            before += " ";
-        } else if (Array.from(key).length === 1) {
-            before += key;
-        } else {
-            return;
-        }
-        replacePreviewText(before, after);
-    }
-
-    function trackCommand(manager, command) {
-        if (!typingPreview || !syncTypingTarget(manager)) return;
-        if (command === "a") {
-            selectionAnchor = 0;
-            previewCaret = null;
-            queuePreviewUpdate();
-            return;
-        }
-        const [low, high] = previewRange();
-        if (command === "delete-word" || (command === "x" && low !== high)) {
-            const before = typed.slice(0, low);
-            replacePreviewText(low === high ? before.replace(/\S*\s*$/, "") : before, typed.slice(high));
-        } else if (command === "z" || command === "redo") {
-            resetPreview();
-        }
-    }
-
     function resetOnOutsidePointer(event) {
-        if (!event.target?.closest?.(board)) resetTyping();
+        if (!event.target?.closest?.(previewBoard) && !toolbarRow?.contains(event.target)) {
+            refreshInputTarget();
+        }
+    }
+
+    function noteKeyboardTouch(event) {
+        if (event.isTrusted && event.target?.closest?.(keyHitSelector) &&
+            toolbarRoot?.contains(event.target) && (event.pointerType === "touch" || event.type.startsWith("touch"))) {
+            lastKeyboardTouch = performance.now();
+        }
     }
 
     function clearSpaceGesture() {
@@ -1391,10 +1590,19 @@
     }
 
     function resetInputTarget() {
+        stopExternalPreview();
+        typingTargetListeners?.abort();
+        typingTargetListeners = undefined;
         typingTarget = null;
+        typingTargetProps = undefined;
         clearSpaceGesture();
         resetPreview();
         resetTyping();
+    }
+
+    function refreshInputTarget() {
+        resetInputTarget();
+        queuePreviewUpdate();
     }
 
     function startSpaceGesture(event, point, pointer, shiftTarget = null) {
@@ -1537,33 +1745,43 @@
         const original = manager.HandleVirtualKeyDown;
         const owned = Object.hasOwn(manager, "HandleVirtualKeyDown");
         const wrapped = function(key, shift) {
-            const target = syncTypingTarget(this);
             const hasDeadKey = !!this.m_strDeadKeyPending;
-            // A pending dead key re-enters with the combined character. Let Steam compose it first.
-            const combining = hasDeadKey && this.m_strDeadKeyNext?.includes(key);
             const send = (text, shiftedKey) => {
-                if (target && typingPreview && !combining) {
-                    try {
-                        trackKey(text, shiftedKey);
-                    } catch {
-                        // The preview must never get in the way of typing.
+                const touch = performance.now() - lastKeyboardTouch < 220;
+                lastKeyboardTouch = -Infinity;
+                const result = original.call(this, text, shiftedKey);
+                const external = externalPreview;
+                if (external?.manager === this && key !== "VKClose" && key !== "VKDone") {
+                    if (key === "Tab" || key === "Enter" || key === "Escape" || externalPreviewApp(this) !== external.app) {
+                        refreshInputTarget();
+                    } else if (external.mirroring) {
+                        if (!(hasDeadKey && this.m_strDeadKeyNext?.includes(key))) mirrorExternalKey(external, text);
+                    } else if (typeof key === "string" && (key.length <= 2 || key === "Backspace" || key === "Delete" ||
+                        key.startsWith("Arrow") || key === "VKPaste" || key === "Home" || key === "End")) {
+                        requestExternalPreview(key === "VKPaste" ? 140 : touch ? 16 : undefined, true);
                     }
                 }
-                return original.call(this, text, shiftedKey);
+                return result;
             };
             const active = managerPatch?.component;
             if (!active?.m_keyboardDiv?.isConnected || this.IsShowingVirtualKeyboard?.Value === false ||
                 !isQwerty(active) || state(active).secondary ||
-                hasDeadKey || !target || (!typingSettings.double_space_period && !typingSettings.sentence_capitalization)) {
+                hasDeadKey || !smartTypingEnabled() || !typingTarget?.isConnected ||
+                this.m_ActiveElementProps !== typingTargetProps ||
+                this.m_ownerWindow?.document?.activeElement !== typingTarget ||
+                (typingTarget.localName === "input" && !previewInputTypes.has(typingTarget.type)) ||
+                privateAutocomplete.test(typingTarget.getAttribute("autocomplete") ?? "") ||
+                (typingTarget.style?.webkitTextSecurity && typingTarget.style.webkitTextSecurity !== "none")) {
                 resetTyping();
                 return send(key, shift);
             }
             return typeText(key, shift, send);
         };
         manager.HandleVirtualKeyDown = wrapped;
-        const changed = manager.OnActiveElementChanged?.Register?.(resetInputTarget);
-        const clicked = manager.OnActiveElementClicked?.Register?.(resetInputTarget);
+        const changed = manager.OnActiveElementChanged?.Register?.(refreshInputTarget);
+        const clicked = manager.OnActiveElementClicked?.Register?.(refreshInputTarget);
         managerPatch = { manager, component, original, owned, wrapped, changed, clicked };
+        queuePreviewUpdate();
     }
 
     function keyName(cap) {
@@ -1621,9 +1839,10 @@
             };
         });
         const rows = halves.map(([left, right]) => [...left, ...right]);
+        const caps = rows.map(row => row.map(([cap]) => cap));
         return {
             ...layout,
-            rgLayout: () => rows.map(row => row.map(([cap]) => cap)),
+            rgLayout: () => caps,
             rgKeycodes: rows.map(row => row.map(([, code]) => code)),
         };
     }
@@ -1709,8 +1928,8 @@
         if (geometryChanged && keyboard === waveKeyboard) invalidateWaveRects();
     }
 
-    function layoutFor(component, layout) {
-        const rows = layout.rgLayout(component.GetLayoutOptions());
+    function layoutFor(layout, options, layer) {
+        const rows = layout.rgLayout(options);
         if (!Array.isArray(rows) || rows.length !== 5 || rows[0]?.length !== 14 ||
             !Array.isArray(layout.rgKeycodes) || rows[4]?.findIndex(cap => keyName(cap) === " ") !== 2) return layout;
         if (!rows[4].some(cap => ["VKClose", "VKDone"].includes(keyName(cap)))) return layout;
@@ -1718,7 +1937,6 @@
         const KeySpec = rows[4][2].constructor;
         const customKey = (key, label) => [Object.assign(new KeySpec(), { key, label, type: 4 }), 0];
         const existing = (row, index) => [rows[row][index], layout.rgKeycodes[row]?.[index] || 0];
-        const layer = state(component);
         const control = customKey(ctrl, "Ctrl");
         const alternate = customKey(alt, "Alt");
         const space = existing(4, 2);
@@ -1805,11 +2023,39 @@
                 return [row.slice(0, midpoint), row.slice(midpoint)];
             }));
         }
+        const caps = available.map(row => row.map(([cap]) => cap));
         return {
             ...layout,
-            rgLayout: () => available.map(row => row.map(([cap]) => cap)),
+            rgLayout: () => caps,
             rgKeycodes: available.map(row => row.map(([, code]) => code)),
         };
+    }
+
+    function renderLayoutFor(component, layout, layer) {
+        const options = component.GetLayoutOptions();
+        const controls = (options.Arrows ? 1 : 0) | (options.Paste ? 2 : 0) |
+            (options.DoneInsteadOfHide ? 4 : 0) | (options.AllowMove ? 8 : 0);
+        const previous = layer.layoutCache;
+        const symbols = !!layer.symbols;
+        if (previous?.native === layout && previous.controls === controls && previous.split === splitMode &&
+            previous.secondary === layer.secondary && previous.symbols === symbols) {
+            layer.splitRows = previous.splitRows;
+            return previous.rendered;
+        }
+        const rendered = layoutFor(layout, options, layer);
+        layer.layoutCache = { native: layout, controls, split: splitMode, secondary: layer.secondary,
+            symbols, splitRows: layer.splitRows, rendered };
+        return rendered;
+    }
+
+    function refreshKeyboardGraphics(keyboard, layer) {
+        if (!layer || (layer.graphicsKeyboard === keyboard && layer.graphicsRows === layer.splitRows &&
+            layer.graphicsLayout === layer.layoutCache)) return;
+        applySplitGeometry(keyboard, layer.splitRows);
+        syncKeyIcons(keyboard, !!layer.splitRows);
+        layer.graphicsKeyboard = keyboard;
+        layer.graphicsRows = layer.splitRows;
+        layer.graphicsLayout = layer.layoutCache;
     }
 
     function sharedWindow() {
@@ -1842,7 +2088,11 @@
             return true;
         }
         if (!Object.hasOwn(editorShortcuts, command)) return false;
-        trackCommand(manager, command);
+        const external = externalPreview;
+        if (external?.manager === manager && external.mirroring && command !== "c") {
+            external.value = { text: "", anchor: 0, caret: 0 };
+            queuePreviewUpdate();
+        }
         if (command === "c" || command === "x") {
             const field = activeTextField(manager);
             if (field && field.selectionStart !== field.selectionEnd &&
@@ -1851,18 +2101,25 @@
         const [action, key, shift] = editorShortcuts[command];
         const shared = sharedWindow();
         const modifiers = shift ? [ctrlCode, shiftCode] : [ctrlCode];
-        const send = () => sendChord(shared.SteamClient?.Input, keyCode(key), modifiers);
-        if (typeof shared.DeckyBackend?.callable !== "function") return send();
+        const send = () => {
+            const handled = sendChord(shared.SteamClient?.Input, keyCode(key), modifiers);
+            if (externalPreview?.manager === manager) requestExternalPreview();
+            return handled;
+        };
+        if (external?.mirroring || typeof shared.DeckyBackend?.callable !== "function") return send();
         const call = shared.DeckyBackend.callable("loader/call_plugin_method");
         void call("__MK_BACKEND_NAME__", "editor_shortcut_gamescope_codex", action).then(
-            handled => { if (!handled) send(); },
+            handled => {
+                if (!handled) send();
+                else if (externalPreview?.manager === manager) requestExternalPreview();
+            },
             () => send(),
         );
         return true;
     }
 
     function attach() {
-        const root = document.querySelector(board);
+        const root = document.querySelector(previewBoard);
         const fiberKey = root && Object.keys(root).find(key => key.startsWith("__reactFiber$"));
         for (let fiber = root?.[fiberKey]; fiber; fiber = fiber.return) {
             const component = fiber.stateNode;
@@ -1873,12 +2130,19 @@
             const type = prototype.TypeKeyInternal;
             const press = prototype.TypeKey;
             const updateTouch = prototype.ToggleStatesUpdate;
+            const mount = prototype.componentDidMount;
             const update = prototype.componentDidUpdate;
             const unmount = prototype.componentWillUnmount;
             const renderLayer = function(layout) {
                 const layer = state(this);
                 layer.splitRows = null;
-                const rendered = layout?.name === "qwerty" ? layoutFor(this, layout) : layout;
+                let rendered = layout;
+                try {
+                    if (layout?.name === "qwerty") rendered = renderLayoutFor(this, layout, layer);
+                    else layer.layoutCache = undefined;
+                } catch {
+                    layer.splitRows = null;
+                }
                 layer.rendered = rendered === layout ? null : layer.secondary ? "fn" : "typing";
                 return render.call(this, rendered);
             };
@@ -1891,7 +2155,11 @@
                 return press.call(this, target, ...args);
             };
             const typeLayer = function(options) {
-                watchManager(this);
+                try {
+                    watchManager(this);
+                } catch {
+                    return type.call(this, options);
+                }
                 if (!isQwerty(this)) {
                     resetTyping();
                     return type.call(this, options);
@@ -1974,18 +2242,19 @@
                 }
                 return next;
             };
-            const updateLayer = function(...args) {
-                const result = update?.apply(this, args);
-                const layer = stateFor.get(this);
-                const keyboard = this.m_keyboardDiv;
+            const refreshLayer = component => {
+                const layer = stateFor.get(component);
+                const keyboard = component.m_keyboardDiv;
+                if (keyboard?.matches(previewBoard)) trackKeyFocus(keyboard);
                 if (keyboard?.matches(board)) {
-                    keyboardComponent = this;
-                    trackKeyFocus(keyboard);
-                    applySplitGeometry(keyboard, layer?.splitRows);
-                    syncKeyIcons(keyboard, !!layer?.splitRows);
+                    keyboardComponent = component;
+                    refreshKeyboardGraphics(keyboard, layer);
+                } else if (keyboardComponent === component) {
+                    keyboardComponent = undefined;
+                }
+                if (keyboard?.matches(previewBoard)) {
+                    watchManager(component);
                     showControls(keyboard);
-                } else if (keyboardComponent === this) {
-                    trackKeyFocus(undefined);
                 }
                 if (keyboard && layer?.rendered && keyboard.matches(board)) {
                     if (keyboard.getAttribute(layoutAttribute) !== layer.rendered) {
@@ -2000,41 +2269,75 @@
                     keyboard.querySelector(`[data-key="${alt}"][data-key-row]`)?.toggleAttribute(heldAttribute, layer.alt);
                     layer.marked = layer.ctrl || layer.alt;
                 }
+            };
+            let refreshFrame = 0;
+            let refreshComponent;
+            const cancelRefresh = () => {
+                cancelAnimationFrame(refreshFrame);
+                refreshFrame = 0;
+                refreshComponent = undefined;
+            };
+            const queueLayerRefresh = component => {
+                refreshComponent = component;
+                if (refreshFrame) return;
+                refreshFrame = requestAnimationFrame(() => {
+                    const current = refreshComponent;
+                    refreshFrame = 0;
+                    refreshComponent = undefined;
+                    if (!current?.m_keyboardDiv?.isConnected) return;
+                    try {
+                        refreshLayer(current);
+                    } catch {
+                        // Optional styling and preview controls stay off Steam's render path.
+                    }
+                });
+            };
+            const mountLayer = function(...args) {
+                const result = mount?.apply(this, args);
+                queueLayerRefresh(this);
+                return result;
+            };
+            const updateLayer = function(...args) {
+                const result = update?.apply(this, args);
+                queueLayerRefresh(this);
                 return result;
             };
             const unmountLayer = function(...args) {
-                this.m_keyboardDiv?.removeAttribute(layoutAttribute);
-                if (bandKeyboard === this.m_keyboardDiv) trackSpaceBands(undefined);
-                if (keyboardComponent === this) {
-                    keyboardComponent = undefined;
-                    trackKeyFocus(undefined);
+                const keyboard = this.m_keyboardDiv;
+                const result = unmount?.apply(this, args);
+                if (refreshComponent === this) cancelRefresh();
+                try {
+                    keyboard?.removeAttribute(layoutAttribute);
+                    if (bandKeyboard === keyboard) trackSpaceBands(undefined);
+                    if (keyboardComponent === this) keyboardComponent = undefined;
+                    if (focusKeyboard === keyboard) trackKeyFocus(undefined);
+                    clearKeyEffects();
+                    removeControls();
+                    stateFor.delete(this);
+                    if (managerPatch?.component === this) unwatchManager();
+                    resetPreview();
+                } catch {
+                    // Steam has already released the native keyboard.
                 }
-                clearKeyEffects();
-                removeControls();
-                stateFor.delete(this);
-                if (managerPatch?.component === this) unwatchManager();
-                resetPreview();
-                return unmount?.apply(this, args);
+                return result;
             };
             prototype.RenderStandardKeyboard = renderLayer;
             prototype.TypeKeyInternal = typeLayer;
             if (typeof press === "function") prototype.TypeKey = pressLayer;
             if (typeof updateTouch === "function") prototype.ToggleStatesUpdate = updateTouchLayer;
+            prototype.componentDidMount = mountLayer;
             prototype.componentDidUpdate = updateLayer;
             prototype.componentWillUnmount = unmountLayer;
-            patch = { prototype, render, type, press, updateTouch, update, unmount,
-                renderLayer, typeLayer, pressLayer, updateTouchLayer, updateLayer, unmountLayer };
-            trackKeyFocus(root);
-            watchManager(component);
-            showControls();
+            patch = { prototype, render, type, press, updateTouch, mount, update, unmount,
+                renderLayer, typeLayer, pressLayer, updateTouchLayer, mountLayer, updateLayer, unmountLayer, cancelRefresh };
             observer.disconnect();
+            queueLayerRefresh(component);
             component.forceUpdate();
             return;
         }
     }
 
     // Keep Steam's focus and press styling local to the changed keys.
-    const keyStateTracked = "data-mk-key-state-tracked";
     const focusAttribute = "data-mk-key-focus";
     const capTouchedAttribute = "data-mk-cap-touched";
     const capPressedAttribute = "data-mk-cap-pressed";
@@ -2047,6 +2350,7 @@
         const keyboard = focusKeyboard;
         if (!keyboard) return;
         let moved = false;
+        let replacedCaps = false;
         const changedLegends = new Set();
         for (const record of records) {
             const target = record.target;
@@ -2064,7 +2368,10 @@
             } else if (target.matches?.(keyHitSelector)) {
                 const cap = target.querySelector(effectCapSelector);
                 updateCapStyle(target, cap);
-                if (cap) changedLegends.add(cap);
+                if (cap) {
+                    changedLegends.add(cap);
+                    replacedCaps = true;
+                }
             } else {
                 const cap = target.closest?.(keyCapSelector);
                 if (cap) {
@@ -2074,12 +2381,18 @@
                         for (const added of node.querySelectorAll?.(keyCapSelector) ?? []) {
                             updateCapStyle(added.parentElement, added);
                             changedLegends.add(added);
+                            replacedCaps = true;
                         }
                     }
                 }
             }
         }
         for (const cap of changedLegends) if (keyboard.contains(cap)) updateLegendStyle(cap);
+        if (replacedCaps && keyboardComponent?.m_keyboardDiv === keyboard) {
+            const layer = stateFor.get(keyboardComponent);
+            if (layer) layer.graphicsKeyboard = undefined;
+            refreshKeyboardGraphics(keyboard, layer);
+        }
         if (moved) keyboard.toggleAttribute(focusAttribute, !!keyboard.querySelector("[data-key-row].gpfocus"));
         if (moved && !toolbarRow?.isConnected) showControls(keyboard);
     });
@@ -2120,7 +2433,6 @@
     function trackKeyFocus(keyboard) {
         if (focusKeyboard === keyboard) return;
         focusObserver.disconnect();
-        focusKeyboard?.removeAttribute(keyStateTracked);
         focusKeyboard?.removeAttribute(focusAttribute);
         focusKeyboard?.querySelectorAll(trackedKeyAttributes.map(attribute => `[${attribute}]`).join(",")).forEach(node => {
             for (const attribute of trackedKeyAttributes) node.removeAttribute(attribute);
@@ -2134,11 +2446,16 @@
             }
             focusObserver.observe(keyboard, { childList: true, attributes: true, attributeOldValue: true,
                 attributeFilter: ["class", "src"], subtree: true });
-            keyboard.setAttribute(keyStateTracked, "");
         }
     }
 
-    const observer = new MutationObserver(attach);
+    let attachFrame = 0;
+    const observer = new MutationObserver(() => {
+        if (!attachFrame) attachFrame = requestAnimationFrame(() => {
+            attachFrame = 0;
+            attach();
+        });
+    });
     globalThis[hook] = {
         mode,
         revision,
@@ -2147,6 +2464,8 @@
         refreshSpaceBands,
         restore() {
             observer.disconnect();
+            cancelAnimationFrame(attachFrame);
+            patch?.cancelRefresh();
             trackKeyFocus(undefined);
             spaceTouchListeners.abort();
             clearSpaceGesture();
@@ -2161,12 +2480,16 @@
             document.removeEventListener("pointerdown", resetOnOutsidePointer, true);
             unwatchManager();
             if (patch) {
-                const { prototype, render, type, press, updateTouch, update, unmount,
-                    renderLayer, typeLayer, pressLayer, updateTouchLayer, updateLayer, unmountLayer } = patch;
+                const { prototype, render, type, press, updateTouch, mount, update, unmount,
+                    renderLayer, typeLayer, pressLayer, updateTouchLayer, mountLayer, updateLayer, unmountLayer } = patch;
                 if (prototype.RenderStandardKeyboard === renderLayer) prototype.RenderStandardKeyboard = render;
                 if (prototype.TypeKeyInternal === typeLayer) prototype.TypeKeyInternal = type;
                 if (prototype.TypeKey === pressLayer) prototype.TypeKey = press;
                 if (prototype.ToggleStatesUpdate === updateTouchLayer) prototype.ToggleStatesUpdate = updateTouch;
+                if (prototype.componentDidMount === mountLayer) {
+                    if (mount) prototype.componentDidMount = mount;
+                    else delete prototype.componentDidMount;
+                }
                 if (prototype.componentDidUpdate === updateLayer) {
                     if (update) prototype.componentDidUpdate = update;
                     else delete prototype.componentDidUpdate;
@@ -2191,9 +2514,20 @@
     observer.observe(document.documentElement, { childList: true, subtree: true });
     reduceMotion.addEventListener("change", clearKeyEffects, { signal: spaceTouchListeners.signal });
     window.addEventListener("resize", queueControlsPosition, { signal: spaceTouchListeners.signal });
-    window.addEventListener("blur", resetInputTarget, { signal: spaceTouchListeners.signal });
-    document.addEventListener("focusout", resetInputTarget, { capture: true, signal: spaceTouchListeners.signal });
+    window.addEventListener("blur", () => {
+        if (externalPreviewApp(managerPatch?.manager)) refreshInputTarget();
+        else resetInputTarget();
+    }, { signal: spaceTouchListeners.signal });
+    window.addEventListener("focus", queuePreviewUpdate, { signal: spaceTouchListeners.signal });
+    document.addEventListener("focusout", event => {
+        if (!toolbarRoot?.contains(event.target) && !toolbarRow?.contains(event.target)) refreshInputTarget();
+    }, { capture: true, signal: spaceTouchListeners.signal });
     document.addEventListener("pointerdown", resetOnOutsidePointer, true);
+    const previewTouchOptions = { capture: true, passive: true, signal: spaceTouchListeners.signal };
+    document.addEventListener("pointerdown", noteKeyboardTouch, previewTouchOptions);
+    document.addEventListener("pointerup", noteKeyboardTouch, previewTouchOptions);
+    document.addEventListener("touchstart", noteKeyboardTouch, previewTouchOptions);
+    document.addEventListener("touchend", noteKeyboardTouch, previewTouchOptions);
     const spaceTouchOptions = { capture: true, passive: false, signal: spaceTouchListeners.signal };
     document.addEventListener("touchstart", startSpaceTouch, spaceTouchOptions);
     document.addEventListener("pointerdown", startSpacePointer, spaceTouchOptions);

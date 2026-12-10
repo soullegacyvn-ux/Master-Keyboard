@@ -11,7 +11,7 @@ Master Keyboard redesigns Steam’s on-screen keyboard for **Bazzite and SteamOS
 
 - **Fn and navigation.** Reach F1–F12, Escape, Home, End, Page Up, Page Down and the four arrow keys from the on-screen keyboard.
 - **Text editing.** Select all, cut, copy, paste, undo and redo with dedicated buttons. Tap Ctrl or Alt to hold it for a shortcut.
-- **Typing preview.** See the text you’re typing above the keyboard. Premium adds gestures for moving the cursor and selecting text.
+- **Typing preview.** See the contents of a supported text field above the keyboard. Premium adds gestures for moving the cursor and selecting text.
 - **Split Keyboard · Premium.** Bring the keys within reach of both thumbs in Gaming Mode.
 - **Key press effects · Premium.** Choose RGB Flash, RGB Underglow, Spring, Spark or Edge Wave under **Layout & feedback → Key press effect**. With full motion, RGB Underglow sends a line of color beneath nearby keys in the same row. Edge Wave reaches neighboring keys on four sides. Saved Ripple and Glow selections move to RGB Flash and RGB Underglow, respectively. Select Standard for Steam's usual press feedback. When Steam requests reduced motion, effects fade in place unless **Full effect motion** is enabled.
 - **Visible controller feedback.** A filled focus color shows your selected key. Pressed and held keys sink and darken.
@@ -28,6 +28,8 @@ Switch between Full and Split with the layout icon beside Typing Preview. The Sp
 ### Space gestures · Premium
 
 In Gaming Mode, open **Decky → Master Keyboard → Layout & feedback** and turn on **Typing preview**. The **Preview on/off** button at the upper left of the keyboard also controls whether the gestures are available.
+
+The preview shows existing text, edits and selection in supported Steam fields, Steam Web Browser and connected apps such as Master Browser. It stays hidden for empty fields and fields marked as private. When an external app provides no text, press the eye to preview new on-screen keystrokes for that keyboard session. Use this option in non-private fields.
 
 ![Swipe horizontally on Space to move the cursor within your text. Tap Space to type one space.](docs/features/space-swipe.png)
 

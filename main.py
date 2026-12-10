@@ -5,13 +5,17 @@ import json
 import os
 import pwd
 import re
+import socket
+import stat
+import struct
 import sys
 import tempfile
 from time import monotonic
 from contextlib import suppress
+from functools import cache
 from math import radians, tan
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urldefrag, urlsplit
 
 import aiohttp
 import decky
@@ -21,6 +25,9 @@ STEAM_TARGETS_URL = "http://127.0.0.1:8080/json/list"
 STYLE_ID = "masterkeyboard-style"
 POLL_INTERVAL = 3
 CEF_CLOSE_TIMEOUT = 0.5
+EXTERNAL_PREVIEW_TIMEOUT = 0.25
+EXTERNAL_PREVIEW_MAX_BYTES = 16 * 1024
+EXTERNAL_PREVIEW_MAX_UTF16 = 2048
 CEF_WS_TIMEOUT = (
     aiohttp.ClientWSTimeout(ws_close=CEF_CLOSE_TIMEOUT)
     if hasattr(aiohttp, "ClientWSTimeout")
@@ -93,6 +100,41 @@ LICENSE_CHECK_DELAY = 90
 LICENSE_CHECK_INTERVAL = 24 * 60 * 60
 GAMEPAD_TITLES = {"steam big picture mode", "steam virtual keyboard", "steam keyboard"}
 CLASS_SELECTOR = re.compile(r"\.([a-zA-Z_-][a-zA-Z0-9_-]*)")
+
+
+def gamescope_user_id():
+    steam_display = Path("/tmp/.X11-unix/X0").lstat()
+    app_display = Path("/tmp/.X11-unix/X1").lstat()
+    uid = steam_display.st_uid
+    if (uid and uid == app_display.st_uid and os.geteuid() in (0, uid)
+            and stat.S_ISSOCK(steam_display.st_mode) and stat.S_ISSOCK(app_display.st_mode)):
+        return uid
+    return None
+
+
+def owned_runtime_directory(path, uid):
+    info = path.lstat()
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o077
+
+
+def registered_browser_preview(runtime, uid):
+    directory = runtime / "deck-browser"
+    try:
+        if not owned_runtime_directory(directory, uid):
+            return None
+        descriptor = os.open(directory / "browser-window.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as registration:
+            info = os.fstat(registration.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or
+                    stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= 512):
+                return None
+            browser = json.loads(registration.read(513))
+        identifier = browser.get("id") if isinstance(browser, dict) else None
+        if isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identifier):
+            return directory / f"preview-{identifier}.sock"
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
 
 
 def release_version(version):
@@ -214,13 +256,7 @@ def optimize_live_css(css, aliases):
       style. Steam's keyboard spans the window, so the container's inline size
       is the viewport width minus the keyboard's 4px of side padding.
     """
-    tracked = "[data-mk-key-state-tracked], [data-mk-key-state-tracked] *"
-
-    def key_state(match, marker):
-        # Native layouts and Steam pages without the layout hook keep their original selectors.
-        return f":is(:where({tracked}){marker}, :where(:not({tracked})){match[0]})"
-
-    css = KEY_FOCUS_QUERY.sub(lambda match: key_state(match, ":not([data-mk-key-focus])"), css)
+    css = KEY_FOCUS_QUERY.sub(":not([data-mk-key-focus])", css)
     css = LAYOUT_QUERY.sub(lambda match: {
         "Fn": '[data-mk-layout="typing"]',
         "ABC": '[data-mk-layout="fn"]',
@@ -234,34 +270,34 @@ def optimize_live_css(css, aliases):
         if match[1] == cap:
             states = {name.strip() for name in match[2].split(",")}
             if states == pressed:
-                return key_state(match, "[data-mk-cap-pressed]")
+                return "[data-mk-cap-pressed][data-key-row]"
             if states == toggled:
-                return key_state(match, "[data-mk-cap-toggled]")
+                return "[data-mk-cap-toggled][data-key-row]"
         return match[0]
 
     css = CAP_STATE_QUERY.sub(cap_state, css)
     touch = aliases[CAP_STYLE_CLASSES[0]]
     css = re.sub(rf":has\(\s*>\s*\.{re.escape(cap)}\.{re.escape(touch)}\s*\)",
-                 lambda match: key_state(match, "[data-mk-cap-touched]"), css)
+                 "[data-mk-cap-touched][data-key-row]", css)
 
     def glyph_state(match):
         names = GLYPH_NAMES.findall(match[1])
         choices = ", ".join(f'[data-mk-key-glyph~="{name}"]' for name in names)
-        return key_state(match, f":is({choices})") if choices else match[0]
+        return f":is(:where({choices}), img[src]:not(*))" if choices else match[0]
 
     css = GLYPH_QUERY.sub(glyph_state, css)
     shifted, inactive, altgr, shift_active = (re.escape(aliases[name]) for name in KEY_LEGEND_CLASSES)
     relations = (
         (rf":has\(\s*>\s*span:not\(\.{altgr}\):is\(\s*\.{shifted},\s*\.{inactive}\s*\)\s*\)",
-         "[data-mk-dual-legend]"),
+         ":is(:where([data-mk-dual-legend]), span[class][class]:not(*))"),
         (rf":has\(\s*>\s*\.{shifted}\.{shift_active}\s*\)",
-         "[data-mk-shift-legend]"),
-        (r":has\(\s*svg,\s*img\s*\)", "[data-mk-legend-art]"),
-        (r":has\(\s*>\s*span\s*>\s*svg\s*\)", "[data-mk-cap-svg]"),
-        (r":has\(\s*>\s*svg\s*\)", "[data-mk-direct-svg]"),
+         "[data-mk-shift-legend][data-mk-shift-legend]"),
+        (r":has\(\s*svg,\s*img\s*\)", ":is(:where([data-mk-legend-art]), img:not(*))"),
+        (r":has\(\s*>\s*span\s*>\s*svg\s*\)", ":is(:where([data-mk-cap-svg]), span > svg:not(*))"),
+        (r":has\(\s*>\s*svg\s*\)", ":is(:where([data-mk-direct-svg]), svg:not(*))"),
     )
     for pattern, marker in relations:
-        css = re.sub(pattern, lambda match: key_state(match, marker), css)
+        css = re.sub(pattern, marker, css)
     css = re.sub(r"container-type:\s*inline-size;", "", css)
     css = re.sub(r"container:\s*[\w-]+\s*/\s*inline-size;", "", css)
     css = re.sub(r"@container\s+[\w-]+\s*\(max-width:\s*(\d+)px\)",
@@ -289,16 +325,71 @@ def steam_socket(target, *, shared=False):
     elif title == "sharedjscontext" or (not is_gamepad and title not in GAMEPAD_TITLES):
         return None
 
-    socket = target.get("webSocketDebuggerUrl", "")
-    address = urlsplit(socket)
+    return cef_page_socket(target)
+
+
+def cef_page_socket(target):
+    socket_url = target.get("webSocketDebuggerUrl", "")
+    address = urlsplit(socket_url)
     if (
-        address.scheme == "ws"
+        target.get("type") == "page"
+        and address.username is None and address.password is None
+        and not address.query and not address.fragment
+        and address.scheme == "ws"
         and address.hostname in {"127.0.0.1", "localhost", "::1"}
         and address.port == 8080
-        and address.path.startswith("/devtools/page/")
+        and re.fullmatch(r"/devtools/page/[a-zA-Z0-9_-]+", address.path)
     ):
-        return socket
+        return socket_url
     return None
+
+
+STEAM_WEB_TARGET = """(() => {
+    const main = globalThis.SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance;
+    const manager = main?.VirtualKeyboardManager;
+    if ((!main?.BRouteMatch?.("/externalweb") && !main?.BRouteMatch?.("/steamweb") && !main?.BRouteMatch?.("/store")) ||
+        manager?.IsShowingVirtualKeyboard?.Value !== true) return null;
+    const callback = manager.m_ActiveElementProps?.onTextEntered;
+    if (typeof callback !== "function" ||
+        typeof manager.m_ActiveElementProps?.BIsElementValidForInput === "function") return null;
+    const views = new Set();
+    for (const registry of [globalThis.BrowserAndBackstackInstances,
+                            manager.m_ownerWindow?.BrowserAndBackstackInstances]) {
+        if (Array.isArray(registry)) {
+            for (const view of registry) views.add(view);
+        }
+    }
+    const matches = [...views].filter(view => view?.OnVirtualKeyboardPress === callback &&
+                                             view.m_refKeyboard?.BIsActive?.() === true);
+    if (matches.length !== 1) return null;
+    const view = matches[0];
+    const activeName = main.GetFocusNavContext?.()?.m_activeBrowserView;
+    if ((typeof activeName === "string" && activeName && activeName !== view.name) ||
+        typeof view.name !== "string" || !view.name || view.BIsLoadingURL?.() ||
+        typeof view.URL !== "string" || !view.URL) return null;
+    const url = new URL(view.URL);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+        url.hostname === "steamloopback.host") return null;
+    return {name: view.name, url: url.href, app: main.MainRunningAppID >>> 0};
+})()"""
+
+
+@cache
+def steam_web_preview_script():
+    return (Path(__file__).parent / "assets/steam-web-preview.js").read_text(encoding="utf-8")
+
+
+def bounded_preview(payload):
+    if not isinstance(payload, dict) or payload.keys() != {"text", "anchor", "caret"}:
+        return None
+    text, anchor, caret = payload["text"], payload["anchor"], payload["caret"]
+    if not isinstance(text, str) or len(text) > EXTERNAL_PREVIEW_MAX_UTF16:
+        return None
+    size = len(text.encode("utf-16-le")) // 2
+    if (size > EXTERNAL_PREVIEW_MAX_UTF16 or type(anchor) is not int or type(caret) is not int
+            or not 0 <= anchor <= size or not 0 <= caret <= size):
+        return None
+    return payload
 
 
 def rgb_channels(color):
@@ -746,11 +837,11 @@ class Theme:
         )
 
 
-async def evaluate(socket, request_id, expression, *, await_promise=False):
+async def cef_call(socket, request_id, method, params):
     await socket.send_json({
         "id": request_id,
-        "method": "Runtime.evaluate",
-        "params": {"expression": expression, "returnByValue": True, "awaitPromise": await_promise},
+        "method": method,
+        "params": params,
     })
     async with asyncio.timeout(2):
         async for message in socket:
@@ -761,9 +852,17 @@ async def evaluate(socket, request_id, expression, *, await_promise=False):
                 continue
             packet = payload.get("result", {})
             if "error" in payload or "exceptionDetails" in packet:
-                raise RuntimeError("Steam refused a Masterkeyboard style update")
-            return packet.get("result", {}).get("value")
-    raise RuntimeError("Steam closed the Masterkeyboard styling connection")
+                raise RuntimeError("Steam rejected a Master Keyboard DevTools request")
+            return packet
+    raise RuntimeError("Steam closed the Master Keyboard DevTools connection")
+
+
+async def evaluate(socket, request_id, expression, *, await_promise=False, context_id=None):
+    params = {"expression": expression, "returnByValue": True, "awaitPromise": await_promise}
+    if context_id is not None:
+        params["contextId"] = context_id
+    packet = await cef_call(socket, request_id, "Runtime.evaluate", params)
+    return packet.get("result", {}).get("value")
 
 
 TYPING_TOUCH_SETUP = r"""(enabled => {
@@ -1003,9 +1102,71 @@ PASTE_SETUP = r"""((enabled, plugin) => {
 })"""
 
 
-async def shared_page(client, url, preset):
+STORE_BROWSER_TARGET = r"""(main => {
+    const store = main?.m_StoreBrowser;
+    if (!store) return null;
+    const raw = store.GetBrowser?.();
+    for (const registry of [globalThis.BrowserAndBackstackInstances,
+                            main.VirtualKeyboardManager?.m_ownerWindow?.BrowserAndBackstackInstances]) {
+        const view = registry?.find?.(entry => entry === store || entry === raw || (raw && entry.m_browserView === raw));
+        if (view) return view;
+    }
+    return store;
+})"""
+
+
+STORE_KEYBOARD_SETUP = r"""((enabled, target) => {
+    const key = Symbol.for("masterkeyboard.steamStoreKeyboard");
+    const main = globalThis.SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance;
+    const view = enabled ? target(main) : null;
+    const browser = view?.m_browserView;
+    const ref = view?.m_refKeyboard;
+    const current = globalThis[key];
+    if (browser && current?.browser === browser && current.main === main && current.view === view && current.ref === ref) return;
+    current?.remove();
+    delete globalThis[key];
+    const off = browser?.off ?? browser?.removeListener;
+    if (typeof browser?.on !== "function" || typeof off !== "function" ||
+        typeof ref?.ShowVirtualKeyboard !== "function") return;
+
+    let pending = 0;
+    function onFocus(_node, tag, type, mode, requested) {
+        clearTimeout(pending);
+        if (!requested || mode === "none" || (tag !== "TEXTAREA" &&
+            (tag !== "INPUT" || !["text", "search", "email", "url", "tel", "number", "password"].includes(type)))) return;
+        if (!main.BRouteMatch?.("/store") || !view.m_gamepadBridge?.BClientManagesVirtualKeyboard?.() ||
+            main.VirtualKeyboardManager?.IsShowingVirtualKeyboard?.Value === true) return;
+        // The Store declares its own keyboard handling. Give it the first chance to open Steam's keyboard.
+        const focusedURL = view.URL;
+        pending = setTimeout(() => {
+            if (!main.BRouteMatch?.("/store") || main.MenuStore?.IsAnySideMenuVisible?.() ||
+                globalThis.SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance !== main ||
+                target(main) !== view || view.m_refKeyboard !== ref || view.URL !== focusedURL ||
+                !view.m_gamepadBridge?.BClientManagesVirtualKeyboard?.() ||
+                main.VirtualKeyboardManager?.IsShowingVirtualKeyboard?.Value === true) return;
+            const focused = main.GetFocusNavContext?.()?.m_activeBrowserView;
+            if (focused && focused !== view.name) return;
+            try {
+                const address = new URL(focusedURL);
+                if (address.protocol === "https:" && address.hostname === "store.steampowered.com") {
+                    ref.ShowVirtualKeyboard();
+                }
+            } catch {
+                // The Store view might close or navigate while focus is settling.
+            }
+        }, 20);
+    }
+    browser.on("node-has-focus", onFocus);
+    globalThis[key] = { browser, main, view, ref, remove() {
+        clearTimeout(pending);
+        off.call(browser, "node-has-focus", onFocus);
+    } };
+})"""
+
+
+async def shared_page(client, url, preset, renderer_enabled):
     desired_preset = json.dumps(preset)
-    enabled = json.dumps(preset is not None)
+    enabled = json.dumps(renderer_enabled)
     async with client.ws_connect(url, timeout=CEF_WS_TIMEOUT) as socket:
         probe = f"""(() => {{
             const preset = {desired_preset};
@@ -1017,11 +1178,21 @@ async def shared_page(client, url, preset):
             const paste = globalThis[Symbol.for("masterkeyboard.gamescopePaste")];
             const pasteReady = paste ? {enabled} && paste.manager === keyboard && paste.plugin === {json.dumps(PLUGIN_NAME)}
               : !{enabled} || typeof keyboard?.SendClientPasteCommand !== "function" || !globalThis.DeckyBackend;
-            return soundReady && pasteReady;
+            const storeSetup = globalThis[Symbol.for("masterkeyboard.steamStoreKeyboard")];
+            const main = globalThis.SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance;
+            const store = ({STORE_BROWSER_TARGET})(main);
+            const storeView = store?.m_browserView;
+            const storeSupported = {enabled} && typeof storeView?.on === "function" &&
+                typeof (storeView.off ?? storeView.removeListener) === "function" &&
+                typeof store.m_refKeyboard?.ShowVirtualKeyboard === "function";
+            const storeReady = storeSupported ? storeSetup?.browser === storeView && storeSetup.main === main &&
+                storeSetup.view === store && storeSetup.ref === store.m_refKeyboard : !storeSetup;
+            return soundReady && pasteReady && storeReady;
         }})()"""
         if await evaluate(socket, 1, probe):
             return
-        expression = f"{TYPING_SOUND_SETUP}({desired_preset}); {PASTE_SETUP}({enabled}, {json.dumps(PLUGIN_NAME)})"
+        expression = (f"{TYPING_SOUND_SETUP}({desired_preset}); {PASTE_SETUP}({enabled}, {json.dumps(PLUGIN_NAME)}); "
+                      f"{STORE_KEYBOARD_SETUP}({enabled}, {STORE_BROWSER_TARGET})")
         await evaluate(socket, 2, expression)
 
 
@@ -1500,15 +1671,108 @@ class Plugin:
             return False
         return await self._codex_editor_action(action)
 
+    async def get_gamescope_external_preview(self):
+        if not self.settings["enabled"] or not self.settings["typing_preview"]:
+            return None
+        try:
+            uid = gamescope_user_id()
+            if uid is None:
+                return None
+            runtime = Path(f"/run/user/{uid}")
+            if os.geteuid() == uid:
+                runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or runtime)
+            if not runtime.is_absolute() or not owned_runtime_directory(runtime, uid):
+                return None
+        except OSError:
+            return None
+        codex = runtime / "master-keyboard-codex.sock"
+        preview = await self._read_external_preview(codex, uid)
+        if preview is not None:
+            return preview
+        browser = registered_browser_preview(runtime, uid)
+        return await self._read_external_preview(browser, uid) if browser is not None else None
+
+    async def get_steam_web_preview(self):
+        if (not self.settings["enabled"] or not self.settings["typing_preview"]
+                or getattr(self, "steam_web_preview_busy", False)):
+            return None
+        self.steam_web_preview_busy = True
+        try:
+            script = steam_web_preview_script()
+            async with asyncio.timeout(0.55), aiohttp.ClientSession() as client:
+                async with client.get(STEAM_TARGETS_URL, allow_redirects=False) as response:
+                    response.raise_for_status()
+                    targets = [target for target in await response.json() if isinstance(target, dict)]
+                shared = [socket_url for target in targets if (socket_url := steam_socket(target, shared=True))]
+                if len(shared) != 1:
+                    return None
+                async with client.ws_connect(shared[0], timeout=CEF_WS_TIMEOUT) as trusted:
+                    active = await evaluate(trusted, 1, STEAM_WEB_TARGET)
+                    if not isinstance(active, dict) or not isinstance(url := active.get("url"), str):
+                        return None
+                    pages = [target for target in targets if target.get("type") == "page" and target.get("url") == url]
+                    if len(pages) != 1 or not (socket_url := cef_page_socket(pages[0])):
+                        return None
+                    async with client.ws_connect(socket_url, timeout=CEF_WS_TIMEOUT) as page:
+                        frames = await cef_call(page, 1, "Page.getFrameTree", {})
+                        frame = frames.get("frameTree", {}).get("frame", {})
+                        if (frame.get("url") not in (url, urldefrag(url).url)
+                                or not isinstance(frame_id := frame.get("id"), str)):
+                            return None
+                        context = await cef_call(page, 2, "Page.createIsolatedWorld",
+                                                 {"frameId": frame_id, "worldName": "master-keyboard-preview"})
+                        context_id = context.get("executionContextId")
+                        if type(context_id) is not int or context_id <= 0:
+                            return None
+                        value = bounded_preview(await evaluate(page, 3, f"({script})({json.dumps(url)})",
+                                                               context_id=context_id))
+                    if value is not None and self.settings["enabled"] and self.settings["typing_preview"]:
+                        if await evaluate(trusted, 2, STEAM_WEB_TARGET) == active:
+                            return value
+            return None
+        except (OSError, TypeError, ValueError, RuntimeError, aiohttp.ClientError):
+            return None
+        finally:
+            self.steam_web_preview_busy = False
+
+    async def _read_external_preview(self, provider, uid):
+        writer = None
+        try:
+            provider_info = provider.lstat()
+            if (not stat.S_ISSOCK(provider_info.st_mode) or provider_info.st_uid != uid
+                    or stat.S_IMODE(provider_info.st_mode) != 0o600):
+                return None
+            async with asyncio.timeout(EXTERNAL_PREVIEW_TIMEOUT):
+                reader, writer = await asyncio.open_unix_connection(provider, limit=EXTERNAL_PREVIEW_MAX_BYTES)
+                connection = writer.get_extra_info("socket")
+                if connection is None:
+                    return None
+                credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+                pid, peer_uid, _ = struct.unpack("iII", credentials)
+                if (pid <= 0 or peer_uid != uid or not self.settings["enabled"]
+                        or not self.settings["typing_preview"]):
+                    return None
+                writer.write(b"preview\n")
+                await writer.drain()
+                response = await reader.readuntil(b"\n")
+            if len(response) > EXTERNAL_PREVIEW_MAX_BYTES:
+                return None
+            if not self.settings["enabled"] or not self.settings["typing_preview"]:
+                return None
+            return bounded_preview(json.loads(response.decode("utf-8")))
+        except (OSError, ValueError, TimeoutError, EOFError, RecursionError, asyncio.LimitOverrunError):
+            return None
+        finally:
+            if writer is not None:
+                writer.close()
+
     async def _codex_editor_action(self, *args):
         async with self.editor_action_lock:
             if not self.settings["enabled"]:
                 return False
             try:
-                uid = Path("/tmp/.X11-unix/X0").stat().st_uid
-                if not uid or Path("/tmp/.X11-unix/X1").stat().st_uid != uid:
-                    return False
-                if os.geteuid() not in (0, uid):
+                uid = gamescope_user_id()
+                if uid is None:
                     return False
                 user = pwd.getpwuid(uid)
                 permissions = {"user": uid, "group": user.pw_gid, "extra_groups": ()} if os.geteuid() == 0 else {}
@@ -1578,7 +1842,7 @@ class Plugin:
                 for target in targets if (url := steam_socket(target))
             ]
             updates.extend(
-                shared_page(client, url, preset if revision else None)
+                shared_page(client, url, preset if revision else None, bool(revision))
                 for target in targets if (url := steam_socket(target, shared=True))
             )
             outcomes = await asyncio.gather(*updates, return_exceptions=True)

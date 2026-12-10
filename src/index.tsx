@@ -1646,8 +1646,8 @@ function Content({ bundleVersion }: { bundleVersion: string }) {
                   <ToggleField
                     label="Typing preview"
                     description={access.active
-                      ? "Drag Space to move the cursor. Hold Shift and drag to select text."
-                      : "Show text above the keyboard. Cursor and selection gestures are included with Premium."}
+                      ? "Show existing text and edits in supported fields. Drag Space to move the cursor, or hold Shift and drag to select."
+                      : "Show existing text and edits above the keyboard in supported fields."}
                     bottomSeparator="none"
                     checked={settings.typing_preview ?? false}
                     onChange={(typing_preview) => update({ typing_preview })}
