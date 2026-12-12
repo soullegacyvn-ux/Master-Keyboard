@@ -1,5 +1,7 @@
+import { companionRelease } from './companion-catalog';
+
 type CompanionRelease = {
-  name: string;
+  name: "Master Browser";
   version: string;
   artifact: string;
   checksum: string;
@@ -36,7 +38,8 @@ function withTimeout<T>(operation: Promise<T>, milliseconds: number) {
   return Promise.race([operation, timeout]).finally(() => clearTimeout(timer));
 }
 
-export async function requestCompanionInstall(release: CompanionRelease) {
+export async function requestCompanionInstall(pinned: CompanionRelease) {
+  let release = pinned;
   if (requests.has(release.name)) return 'pending';
   const { DeckyBackend: backend, DeckyPluginLoader: loader } = window as DeckyWindow;
   if (!backend) throw new Error('Decky installer is unavailable');
@@ -44,13 +47,17 @@ export async function requestCompanionInstall(release: CompanionRelease) {
   requests.add(release.name);
   try {
     if (await withTimeout(isInstalled(backend, release.name), 5000)) return 'already-installed';
+    // A newer catalog entry always uses Decky's confirmation. Only the ZIP
+    // pinned in this build is eligible for the existing one-click path.
+    const latest = await companionRelease(pinned.name, pinned.version).catch(() => null);
+    if (latest && latest.version !== pinned.version) release = latest;
     const start = () => backend.call<void>(
       'utilities/install_plugin', release.artifact, release.name, release.version, release.checksum, firstInstall,
     );
     const version = loader?.deckyState?.publicState().versionInfo?.current?.replace(/^v/, '');
     const prompts = [...(backend.eventListeners?.get(promptEvent) ?? [])]
       .filter((listener) => listener.name === 'bound addPluginInstallPrompt');
-    if (version !== '3.3.1' || prompts.length !== 1) {
+    if (release !== pinned || version !== '3.3.1' || prompts.length !== 1) {
       await withTimeout(start(), 5000);
       return 'confirm';
     }

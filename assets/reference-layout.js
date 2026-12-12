@@ -543,8 +543,6 @@
     let previewUpdateFrame = 0;
     let revealCaretFrame = 0;
     const previewGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-    let segmentedText = "";
-    let caretStops = [0];
     let managerPatch;
     let typingTarget = null;
     let typingTargetProps;
@@ -1012,13 +1010,18 @@
     }
 
     const previewInputTypes = new Set(["text", "search", "email", "url", "tel"]);
-    const privateAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[\w-]+)(?=\s|$)/i;
-    const privateInputHint = /passw|passcode|one.time.code|security.code|\botp\b|masked|sensitive|credit.card/i;
+    const privateAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[\w-]+|webauthn)(?=\s|$)/i;
+
+    function privateInputHint(value) {
+        if (!value) return false;
+        const label = value.slice(0, 256).replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2");
+        return /pass[\s_-]*(?:w|code)|one[\s_-]*time[\s_-]*code|(?:verification|security|auth)[\s_-]*code|masked|sensitive|credit[\s_-]*card|card[\s_-]*number|(?:^|[^a-z])(?:otp|pin|cvv|cvc|csc)(?:[^a-z]|$)/i.test(label);
+    }
 
     function privateKeyboardProps(props) {
         return Object.entries(props ?? {}).some(([name, value]) =>
-            (privateInputHint.test(name) && value && typeof value !== "function") ||
-            (typeof value === "string" && privateInputHint.test(value)));
+            (value && typeof value !== "function" && privateInputHint(name)) ||
+            (typeof value === "string" && privateInputHint(value)));
     }
 
     function publicTextEditor(manager) {
@@ -1045,6 +1048,21 @@
             const textEditor = field.localName === "input" ? previewInputTypes.has(field.type) :
                 field.localName === "textarea" || field.isContentEditable;
             if (!textEditor || privateAutocomplete.test(field.getAttribute("autocomplete") ?? "")) return null;
+            // A PIN may use a plain text input. Numeric input alone also covers harmless quantities.
+            for (const name of ["name", "id", "aria-label", "placeholder", "title"]) {
+                if (privateInputHint(field.getAttribute(name))) return null;
+            }
+            const labels = field.labels;
+            for (let i = 0; i < 8 && labels?.[i]; i++) {
+                if (privateInputHint(labels[i].textContent)) return null;
+            }
+            const labelledBy = field.getAttribute("aria-labelledby");
+            if (labelledBy) {
+                for (const id of labelledBy.slice(0, 256).split(/\s+/, 8)) {
+                    const label = field.ownerDocument?.getElementById(id);
+                    if (label && label !== field && privateInputHint(label.textContent)) return null;
+                }
+            }
             const textSecurity = field.ownerDocument?.defaultView?.getComputedStyle(field).webkitTextSecurity ??
                 field.style?.webkitTextSecurity;
             if (textSecurity && textSecurity !== "none") return null;
@@ -1129,7 +1147,7 @@
 
     function requestExternalPreview(delay = 95, edited = false) {
         const state = externalPreview;
-        if (!state || !state.read || state.mirroring || performance.now() < state.retryAfter) return;
+        if (!state || !state.read || state.mirroring) return;
         if (edited) {
             state.editRevision++;
             state.verifyTouchEdit = delay === 16;
@@ -1142,7 +1160,8 @@
         clearTimeout(state.timer);
         const active = () => externalPreview === state && toolbarRow?.isConnected && previewShown() &&
             !state.mirroring && externalPreviewApp(state.manager) === state.app;
-        const wait = Math.max(0, lastExternalPreviewRead + 90 - now,
+        // Keep one trailing read for edits made while a provider was unavailable.
+        const wait = Math.max(0, state.retryAfter - now, lastExternalPreviewRead + 90 - now,
             Math.min(delay, state.pendingSince + 220 - now));
         state.timer = setTimeout(async () => {
             state.timer = 0;
@@ -1268,8 +1287,6 @@
         typed = "";
         selectionAnchor = null;
         previewCaret = null;
-        segmentedText = "";
-        caretStops = [0];
         removePreview();
     }
 
@@ -1527,28 +1544,29 @@
     }
 
     function movePreviewCaret(steps, extend = false) {
-        if (!typingPreview || previewDismissed || !syncTypingTarget(managerPatch?.manager) || !typed) return 0;
-        if (typed !== segmentedText) {
-            segmentedText = typed;
-            caretStops = [0];
-            for (const { index, segment } of previewGraphemes.segment(typed)) {
-                caretStops.push(index + segment.length);
-            }
-        }
-        const end = caretStops.length - 1;
+        if (!steps || !typingPreview || previewDismissed || !syncTypingTarget(managerPatch?.manager) || !typed) return 0;
         const [low, high] = previewRange();
         const collapse = !extend && low !== high;
-        const origin = collapse ? (steps < 0 ? low : high) : (previewCaret ?? typed.length);
-        const current = caretStops.findLastIndex(stop => stop <= origin);
-        const next = Math.max(0, Math.min(end, current + steps - (collapse ? Math.sign(steps) : 0)));
-        const caret = next === end ? null : caretStops[next];
+        const left = steps < 0;
+        const origin = collapse ? (left ? low : high) : (previewCaret ?? typed.length);
+        // The first arrow collapses a selection. Visit only the graphemes the swipe crosses.
+        const segments = previewGraphemes.segment(typed);
+        let next = origin;
+        let presses = Number(collapse);
+        while (presses < Math.abs(steps)) {
+            const segment = segments.containing(left ? next - 1 : next);
+            if (!segment) break;
+            next = left ? segment.index : segment.index + segment.segment.length;
+            presses++;
+        }
+        const caret = next === typed.length ? null : next;
         const anchor = extend ? (selectionAnchor ?? origin) : null;
         if (previewCaret !== caret || selectionAnchor !== anchor) {
             previewCaret = caret;
             selectionAnchor = anchor;
             queuePreviewUpdate();
         }
-        return Math.abs(next - current) + Number(collapse);
+        return presses;
     }
 
     function activeTextField(manager) {
@@ -1657,6 +1675,21 @@
         if (!typingSettings.space_cursor_swipe || !typingPreview || previewDismissed) return;
         if (event.touches.length === 1) {
             startSpaceGesture(event, event.changedTouches[0], false);
+            return;
+        }
+        // The second thumb can reach a letter before the first thumb releases Space.
+        const gesture = spaceGesture;
+        if (gesture && event.touches.length === 2 && !gesture.pointer && !gesture.axis && !gesture.selecting &&
+            gesture.hit.isConnected && gesture.component === managerPatch?.component && isQwerty(gesture.component) &&
+            Array.prototype.some.call(event.changedTouches, touch => {
+                const key = touch.target.closest?.(keyHitSelector)?.dataset.key;
+                return key?.length === 1 && key !== " ";
+            })) {
+            const originalTarget = typingTarget;
+            clearSpaceGesture();
+            if (originalTarget && originalTarget === syncTypingTarget(managerPatch.manager)) {
+                gesture.component.TypeKey(gesture.hit);
+            }
             return;
         }
         const point = Array.from(event.changedTouches).find(touch => touch.target.closest?.(spaceKey));

@@ -22,7 +22,7 @@ Check out the release tag that matches the ZIP before building. Tags from v1.2.1
 - The six included themes work offline. Trial, purchase, and restore actions use the Master Keyboard store endpoint and a public key to verify signed theme downloads. The 24-hour trial is tied to the plugin’s installation ID and has its own signed expiry. Server-side commerce code and the paid artwork downloads are separate from this Decky client.
 - The manual update action uses the Master Keyboard catalog and GitHub Releases. The optional Plasma setup action uses the separate Plasma GitHub repository and validates the SHA-256 of its package before running the installer as the desktop user.
 - Signing out sends the signed purchase proof to the store to release the current device. The client clears its local Premium entitlement after the store confirms the release.
-- The Master Browser button passes the pinned companion release URL and SHA-256 to Decky. On Decky 3.3.1 the button authorizes the matching request directly. Other versions use Decky's confirmation dialog.
+- The Master Browser button looks up the stable release in the update catalog and checks the GitHub asset URL and checksum format. If the catalog is unavailable, it falls back to the release pinned in this build. On Decky 3.3.1 only the exact pinned package qualifies for one-click installation. Newer catalog releases and other Decky versions use Decky's confirmation dialog.
 - The support form sends the email and message entered by the user when submitted.
 
 See [LICENSE](LICENSE) and [asset and dependency notices](assets/ASSET-SOURCES.txt) for applicable terms.

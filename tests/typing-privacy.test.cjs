@@ -10,14 +10,17 @@ const source = ts.createSourceFile(filename, readFileSync(filename, 'utf8'), ts.
 const declarations = source.statements[0].expression.expression.body.statements;
 const testDeclarations = new Set([
     'typingTarget', 'typingTargetProps', 'typingTargetListeners', 'managerPatch', 'previewInputTypes', 'privateAutocomplete', 'typed',
-    'selectionAnchor', 'previewCaret', 'segmentedText', 'caretStops', 'lastCommitted',
+    'selectionAnchor', 'previewCaret', 'lastCommitted',
     'firstSpaceAt', 'capitalizeNext', 'previewGraphemes', 'publicTextEditor',
     'syncTypingTarget', 'resetInputTarget', 'resetTyping', 'resetPreview', 'watchManager',
     'readPreviewField', 'isQwerty', 'smartTypingEnabled', 'privateInputHint', 'privateKeyboardProps',
     'externalPreviewApp', 'mirrorExternalKey', 'lastKeyboardTouch',
 ]);
-const hook = declarations.filter(node => testDeclarations.has(node.name?.text ??
-    node.declarationList?.declarations[0]?.name.text)).map(node => node.getText(source)).join('\n');
+function extract(names) {
+    return declarations.filter(node => names.has(node.name?.text ??
+        node.declarationList?.declarations[0]?.name.text)).map(node => node.getText(source)).join('\n');
+}
+const hook = extract(testDeclarations);
 
 function textEditor(type = 'text', autocomplete = '', text) {
     return {
@@ -105,6 +108,29 @@ test('password, one-time code and masked fields use native input without preview
         assert.deepEqual(keyboard.sent, ['a']);
         assert.equal(keyboard.preview(), null);
         assert.equal(keyboard.smartCount(), 0);
+    }
+});
+
+test('sensitive labels suppress plain-text previews while ordinary numeric fields stay readable', () => {
+    for (const hints of [
+        { name: 'otp', inputMode: 'numeric' }, { id: 'accountPin' }, { id: 'userOTPField' },
+        { 'aria-label': 'Enter PIN' }, { placeholder: 'Verification code' }, { title: 'Card CVV' },
+        { 'aria-labelledby': 'heading prompt' }, { labels: [{ textContent: 'Security code' }] },
+    ]) {
+        const field = Object.assign(textEditor(), hints, { getAttribute: name => hints[name] ?? null });
+        const keyboard = setup(field, validProps);
+        field.ownerDocument = keyboard.manager.m_ownerWindow.document;
+        field.ownerDocument.getElementById = id => id === 'prompt' ? { textContent: 'PIN' } : null;
+        assert.equal(keyboard.preview(), null);
+        keyboard.manager.HandleVirtualKeyDown('7', false);
+        assert.deepEqual(keyboard.sent, ['7']);
+        assert.equal(keyboard.smartCount(), 0);
+    }
+    for (const name of ['shipping', 'spin', 'quantity', 'shopping_cart']) {
+        const field = textEditor('text', '', '123');
+        field.inputMode = 'numeric';
+        field.getAttribute = attr => attr === 'name' ? name : null;
+        assert.equal(setup(field, validProps).preview()[0], '123');
     }
 });
 
@@ -213,10 +239,9 @@ test('a touch key forwards to Steam before requesting a next-frame external prev
     ]);
 });
 
-test('touch snapshots coalesce and stale reads do not update a newer edit or field', async () => {
+function previewScheduler() {
     const names = new Set(['requestExternalPreview', 'stopExternalPreview', 'externalPreviewInFlight', 'lastExternalPreviewRead']);
-    const scheduler = declarations.filter(node => names.has(node.name?.text ??
-        node.declarationList?.declarations[0]?.name.text)).map(node => node.getText(source)).join('\n');
+    const scheduler = extract(names);
     let time = 0;
     let nextTimer = 0;
     const timers = new Map();
@@ -247,6 +272,11 @@ test('touch snapshots coalesce and stale reads do not update a newer edit or fie
         time = until;
     }
     const flush = () => new Promise(setImmediate);
+    return { api, sandbox, newState, advance, reads, flush, paintCount: () => paints };
+}
+
+test('touch snapshots coalesce and stale reads do not update a newer edit or field', async () => {
+    const { api, sandbox, newState, advance, reads, flush, paintCount } = previewScheduler();
     const first = sandbox.externalPreview = newState(23);
     api.requestExternalPreview(16, true);
     advance(16);
@@ -256,7 +286,7 @@ test('touch snapshots coalesce and stale reads do not update a newer edit or fie
     api.requestExternalPreview(16, true);
     reads[0].resolve({ text: 'stale edit', anchor: 10, caret: 10 });
     await flush();
-    assert.equal(paints, 0);
+    assert.equal(paintCount(), 0);
     advance(106);
     assert.equal(reads.length, 2);
 
@@ -268,13 +298,13 @@ test('touch snapshots coalesce and stale reads do not update a newer edit or fie
     reads[1].resolve({ text: 'previous field', anchor: 0, caret: 0 });
     await flush();
     assert.equal(first.value, undefined);
-    assert.equal(paints, 0);
+    assert.equal(paintCount(), 0);
     advance(196);
     assert.equal(reads.length, 3);
     reads[2].resolve({ text: 'current field', anchor: 0, caret: 0 });
     await flush();
     assert.equal(second.value.text, 'current field');
-    assert.equal(paints, 1);
+    assert.equal(paintCount(), 1);
     advance(700);
     assert.deepEqual(reads.map(read => read.time), [16, 106, 196]);
 
@@ -288,4 +318,85 @@ test('touch snapshots coalesce and stale reads do not update a newer edit or fie
     advance(1500);
     assert.deepEqual(reads.map(read => read.time), [16, 106, 196, 716, 836]);
     assert.equal(second.value.text, 'updated after touch');
+});
+
+test('edits during a provider cooldown schedule one read unless the keyboard closes', async () => {
+    for (const close of [false, true]) {
+        const { api, sandbox, newState, advance, reads, flush, paintCount } = previewScheduler();
+        sandbox.externalPreview = newState(20);
+        api.requestExternalPreview(0);
+        advance(0);
+        reads[0].resolve(null);
+        await flush();
+        advance(180);
+        reads[1].resolve(null);
+        await flush();
+        for (const time of [240, 320, 400]) {
+            advance(time);
+            api.requestExternalPreview(16, true);
+        }
+        if (close) api.stopExternalPreview();
+        advance(779);
+        assert.equal(reads.length, 2);
+        advance(780);
+        if (!close) {
+            assert.equal(reads[2].time, 780);
+            reads[2].resolve({ text: 'new', anchor: 3, caret: 3 });
+            await flush();
+        }
+        advance(3000);
+        assert.equal(reads.length, close ? 2 : 3);
+        assert.equal(paintCount(), close ? 0 : 1);
+    }
+});
+
+test('a second thumb commits a pending Space exactly once, excluding swipes and changed targets', () => {
+    const functions = extract(new Set(['startSpaceTouch', 'clearSpaceGesture', 'keyHitSelector', 'spaceKey', 'shiftKey', 'heldAttribute']));
+    const typed = [];
+    const hit = { isConnected: true, removeAttribute() {} };
+    const field = {};
+    const component = { TypeKey(key) { typed.push(key); } };
+    const sandbox = {
+        typingSettings: { space_cursor_swipe: true }, typingPreview: true, previewDismissed: false,
+        managerPatch: { component }, isQwerty: () => true, typingTarget: field, syncTypingTarget: () => field,
+    };
+    const start = runInNewContext(functions + '\nstartSpaceTouch', sandbox);
+    const second = { identifier: 2, target: { closest: selector =>
+        selector === '[data-key][data-key-row]' ? { dataset: { key: 'a' } } : null } };
+    const event = { changedTouches: [second], touches: [{ identifier: 1 }, second] };
+    for (const extra of [{}, { axis: 'horizontal' }, { axis: 'vertical' }, { selecting: true }]) {
+        sandbox.spaceGesture = { hit, component, ...extra };
+        start(event);
+        assert.equal(sandbox.spaceGesture, undefined);
+    }
+    sandbox.spaceGesture = { hit, component };
+    sandbox.syncTypingTarget = () => ({});
+    start(event);
+    assert.deepEqual(typed, [hit]);
+});
+
+test('Space swipes step over graphemes and collapse selections without enumerating a whole draft', () => {
+    const functions = extract(new Set(['previewRange', 'movePreviewCaret']));
+    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+    const text = 'a'.repeat(50000) + 'o\u0302\u0301👩‍💻';
+    const sandbox = {
+        typingPreview: true, previewDismissed: false, managerPatch: {}, syncTypingTarget: () => true,
+        typed: text, previewCaret: null, selectionAnchor: null, queuePreviewUpdate() {},
+        previewGraphemes: { segment(value) {
+            const segments = segmenter.segment(value);
+            return { containing: position => segments.containing(position) };
+        } },
+    };
+    const move = runInNewContext(functions + '\nmovePreviewCaret', sandbox);
+    assert.equal(move(-1), 1);
+    assert.equal(sandbox.previewCaret, 50003);
+    assert.equal(move(-1, true), 1);
+    assert.equal(sandbox.selectionAnchor, 50003);
+    assert.equal(sandbox.previewCaret, 50000);
+    assert.equal(move(1), 1);
+    assert.equal(sandbox.previewCaret, 50003);
+    assert.equal(sandbox.selectionAnchor, null);
+    assert.equal(move(20), 1);
+    assert.equal(sandbox.previewCaret, null);
+    assert.equal(move(1), 0);
 });
