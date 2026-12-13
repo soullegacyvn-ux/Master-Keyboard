@@ -1010,12 +1010,12 @@
     }
 
     const previewInputTypes = new Set(["text", "search", "email", "url", "tel"]);
-    const privateAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[\w-]+|webauthn)(?=\s|$)/i;
+    const privateAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[\w-]+|transaction-(?:amount|currency)|webauthn)(?=\s|$)/i;
 
     function privateInputHint(value) {
         if (!value) return false;
         const label = value.slice(0, 256).replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2");
-        return /pass[\s_-]*(?:w|code)|one[\s_-]*time[\s_-]*code|(?:verification|security|auth)[\s_-]*code|masked|sensitive|credit[\s_-]*card|card[\s_-]*number|(?:^|[^a-z])(?:otp|pin|cvv|cvc|csc)(?:[^a-z]|$)/i.test(label);
+        return /pass[\s_-]*(?:w|code|phrase)|one[\s_-]*time[\s_-]*code|(?:verification|security|auth)[\s_-]*code|masked|sensitive|credit[\s_-]*card|card[\s_-]*(?:number|expiry|expiration|code)|(?:^|[^a-z])(?:otp|pin|cvv|cvc|csc|iban)(?:[^a-z]|$)|mật khẩu|mã xác (?:minh|thực)|contraseña|mot de passe|kennwort/i.test(label);
     }
 
     function privateKeyboardProps(props) {
@@ -1042,7 +1042,11 @@
                     field = tree.GetLastFocusedNode?.()?.Element;
                 }
             }
-            while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+            for (let depth = 0; field?.shadowRoot?.activeElement; depth++) {
+                if (depth >= 8 || privateInputHint(field.localName) || privateInputHint(field.getAttribute("aria-label")) ||
+                    privateAutocomplete.test(field.getAttribute("autocomplete") ?? "")) return null;
+                field = field.shadowRoot.activeElement;
+            }
             if (!field?.isConnected || field.ownerDocument && field.ownerDocument !== owner.document ||
                 field.disabled || field.readOnly) return null;
             const textEditor = field.localName === "input" ? previewInputTypes.has(field.type) :
@@ -1059,7 +1063,7 @@
             const labelledBy = field.getAttribute("aria-labelledby");
             if (labelledBy) {
                 for (const id of labelledBy.slice(0, 256).split(/\s+/, 8)) {
-                    const label = field.ownerDocument?.getElementById(id);
+                    const label = (field.getRootNode?.() ?? field.ownerDocument)?.getElementById(id);
                     if (label && label !== field && privateInputHint(label.textContent)) return null;
                 }
             }
@@ -1297,7 +1301,7 @@
             node.addEventListener(type, event => {
                 event.preventDefault();
                 event.stopPropagation();
-                if (type === "pointerdown") onTap();
+                if (type === "pointerdown") onTap(event);
             });
         }
     }
@@ -1470,7 +1474,7 @@
                 "box-sizing:border-box;max-width:min(calc(100% - 280px),960px);" +
                 "contain:layout paint;overflow:hidden;padding:7px 14px;border-radius:10px;border:1px solid #ffffff2e;" +
                 "background:#101216f0;color:#f3f5f8;font:600 16px/1.3 system-ui,sans-serif;" +
-                "white-space:pre;pointer-events:auto;";
+                "white-space:pre;pointer-events:auto;touch-action:none;user-select:none;cursor:text;";
             const caret = document.createElement("span");
             caret.setAttribute("data-mk-preview-caret", "");
             caret.style.cssText = "display:inline-block;position:relative;inline-size:0;";
@@ -1482,7 +1486,7 @@
             selected.style.cssText = "background:#3d6092;color:inherit;";
             selected.appendChild(document.createTextNode(""));
             strip.append(document.createTextNode(""), caret, selected, document.createTextNode(""));
-            shield(strip, () => {});
+            enablePreviewSelection(strip);
             host.appendChild(strip);
         }
         const previous = renderedPreview?.strip === strip ? renderedPreview : null;
@@ -1496,6 +1500,7 @@
         const [selectionStart, selectionEnd] = previewRange();
         const low = Math.max(start, selectionStart);
         const high = Math.min(limit, selectionEnd);
+        renderedPreview.start = start;
         const parts = [
             [strip.firstChild, typed.slice(start, low)],
             [mark.firstChild, typed.slice(low, high)],
@@ -1543,8 +1548,8 @@
         return [Math.min(caret, anchor), Math.max(caret, anchor)];
     }
 
-    function movePreviewCaret(steps, extend = false) {
-        if (!steps || !typingPreview || previewDismissed || !syncTypingTarget(managerPatch?.manager) || !typed) return 0;
+    function movePreviewCaret(steps, extend = false, owner = syncTypingTarget(managerPatch?.manager)) {
+        if (!steps || !typingPreview || previewDismissed || !owner || !typed) return 0;
         const [low, high] = previewRange();
         const collapse = !extend && low !== high;
         const left = steps < 0;
@@ -1574,37 +1579,179 @@
         return typeof field?.selectionStart === "number" && typeof field.setSelectionRange === "function" ? field : null;
     }
 
-    function extendTextSelection(field, presses, left) {
-        const backward = field.selectionDirection === "backward";
-        const anchor = backward ? field.selectionEnd : field.selectionStart;
-        let edge = backward ? field.selectionStart : field.selectionEnd;
-        const segments = previewGraphemes.segment(field.value);
-        for (let i = 0; i < presses; i++) {
-            const segment = segments.containing(left ? edge - 1 : edge);
-            if (!segment) break;
-            edge = left ? segment.index : segment.index + segment.segment.length;
+    function selectionOwner() {
+        const manager = managerPatch?.manager;
+        if (!manager || !previewShown()) return null;
+        const field = syncTypingTarget(manager);
+        if (field) return field;
+        // A provider snapshot is different from an opt-in echo of new keystrokes.
+        // Only a confirmed editor can receive cursor commands.
+        const remote = externalPreview;
+        return remote?.manager === manager && !remote.mirroring && remote.value?.text &&
+            remote.app === externalPreviewApp(manager) ? remote : null;
+    }
+
+    function selectLocal(field, anchor, caret) {
+        if (typeof field.selectionStart === "number" && typeof field.setSelectionRange === "function") {
+            if (field.value !== typed) return false;
+            field.setSelectionRange(Math.min(anchor, caret), Math.max(anchor, caret),
+                caret < anchor ? "backward" : "forward");
+            return true;
         }
-        field.setSelectionRange(Math.min(anchor, edge), Math.max(anchor, edge), edge < anchor ? "backward" : "forward");
+        if (!field.isContentEditable || field.textContent !== typed) return false;
+        const doc = field.ownerDocument;
+        const nodes = doc.createTreeWalker(field, NodeFilter.SHOW_TEXT);
+        let base, edge, start = 0;
+        for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+            const end = start + node.length;
+            if (!base && anchor <= end) base = [node, anchor - start];
+            if (!edge && caret <= end) edge = [node, caret - start];
+            if (base && edge) {
+                doc.getSelection().setBaseAndExtent(...base, ...edge);
+                return true;
+            }
+            start = end;
+        }
+        return false;
+    }
+
+    function sendArrows(active, owner, count, left, extend) {
+        const direction = left ? "ArrowLeft" : "ArrowRight";
+        const input = extend && sharedWindow().SteamClient?.Input;
+        if (extend && typeof input?.ControllerKeyboardSetKeyState !== "function") return false;
+        for (let index = 0; index < count; index++) {
+            if (managerPatch !== active || (owner !== typingTarget && owner !== externalPreview)) return false;
+            if (extend) sendChord(input, specialKeys[direction], [shiftCode]);
+            else active.original.call(active.manager, direction, false);
+        }
+        return true;
+    }
+
+    function syncGesturePreview(owner, anchor, caret) {
+        if (owner === externalPreview) {
+            owner.value = { text: typed, anchor, caret };
+            // Invalidate an older in-flight read and reconcile with the app after the gesture.
+            requestExternalPreview(60, true);
+        }
+        queuePreviewUpdate();
+    }
+
+    function previewOffset(strip, x) {
+        const view = renderedPreview;
+        if (!view || view.strip !== strip || view.text !== typed) return null;
+        const box = strip.getBoundingClientRect();
+        const y = box.top + box.height / 2;
+        const hit = document.caretRangeFromPoint?.(Math.max(box.left + 1, Math.min(x, box.right - 1)), y);
+        const nodes = [strip.firstChild, view.selectionNode.firstChild, strip.lastChild];
+        let offset = view.start;
+        for (const node of nodes) {
+            if (hit?.startContainer === node) {
+                offset += hit.startOffset;
+                break;
+            }
+            if (node.length && !nodes.includes(hit?.startContainer)) {
+                // Padding, the selection mark or the caret bar may intercept the hit.
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const bounds = range.getBoundingClientRect();
+                if (x <= bounds.left) break;
+                if (x < bounds.right) {
+                    let low = 0, high = node.length;
+                    while (low < high) {
+                        const mid = (low + high) >> 1;
+                        range.setStart(node, mid);
+                        range.setEnd(node, mid + 1);
+                        const glyph = range.getBoundingClientRect();
+                        if (x < (glyph.left + glyph.right) / 2) high = mid;
+                        else low = mid + 1;
+                    }
+                    offset += low;
+                    break;
+                }
+            }
+            offset += node.length;
+        }
+        const glyph = previewGraphemes.segment(typed).containing(offset);
+        return glyph && glyph.index < offset
+            ? (offset - glyph.index < glyph.segment.length / 2 ? glyph.index : glyph.index + glyph.segment.length)
+            : offset;
+    }
+
+    function selectFromPreview(owner, anchor, caret) {
+        if (owner === typingTarget) {
+            if (selectLocal(owner, anchor, caret)) queuePreviewUpdate();
+            return;
+        }
+        const prior = owner.value;
+        if (!prior || prior.text !== typed || (prior.anchor === anchor && prior.caret === caret)) return;
+        const active = managerPatch;
+        const move = (from, to, extend) => {
+            const text = typed.slice(Math.min(from, to), Math.max(from, to));
+            let count = 0;
+            for (const glyph of previewGraphemes.segment(text)) count++;
+            return sendArrows(active, owner, count, to < from, extend);
+        };
+        let from = prior.caret;
+        if (prior.anchor !== anchor || (anchor === caret && prior.anchor !== prior.caret)) {
+            if (prior.anchor !== prior.caret) {
+                const low = Math.min(from, prior.anchor), high = Math.max(from, prior.anchor);
+                const left = Math.abs(anchor - low) <= Math.abs(anchor - high);
+                if (!sendArrows(active, owner, 1, left, false)) return;
+                from = left ? low : high;
+            }
+            if (!move(from, anchor, false)) return;
+            from = anchor;
+        }
+        if (move(from, caret, true)) syncGesturePreview(owner, anchor, caret);
+    }
+
+    function enablePreviewSelection(strip) {
+        let drag;
+        shield(strip, event => {
+            if (!typingSettings.space_cursor_swipe || event.button !== 0 || event.isPrimary === false) return;
+            const owner = selectionOwner();
+            if (!owner || !typed) return;
+            const anchor = previewOffset(strip, event.clientX);
+            if (anchor === null) return;
+            clearSpaceGesture();
+            resetTyping();
+            drag = { id: event.pointerId, anchor, caret: anchor, owner, text: typed };
+            strip.setPointerCapture(event.pointerId);
+            selectFromPreview(owner, anchor, anchor);
+        });
+        const sweep = event => {
+            if (!drag || event.pointerId !== drag.id) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.type === "pointercancel" || event.type === "lostpointercapture" ||
+                drag.owner !== selectionOwner() || typed !== drag.text) {
+                drag = undefined;
+                return;
+            }
+            const caret = previewOffset(strip, event.clientX);
+            if (caret !== null && caret !== drag.caret) {
+                drag.caret = caret;
+                selectFromPreview(drag.owner, drag.anchor, caret);
+            }
+            if (event.type === "pointerup") drag = undefined;
+        };
+        for (const type of ["pointermove", "pointerup", "pointercancel", "lostpointercapture"]) {
+            strip.addEventListener(type, sweep);
+        }
     }
 
     function moveInputCaret(steps) {
         const active = managerPatch;
-        const extend = spaceGesture.selecting;
-        const field = extend ? activeTextField(active.manager) : null;
-        const input = extend ? sharedWindow().SteamClient?.Input : null;
-        if (extend && !field && typeof input?.ControllerKeyboardSetKeyState !== "function") return;
-        const presses = movePreviewCaret(steps, extend);
+        const gesture = spaceGesture;
+        const owner = selectionOwner();
+        if (!owner || owner !== gesture?.owner || !spaceGesture) return clearSpaceGesture();
+        const extend = gesture.selecting;
+        const presses = movePreviewCaret(steps, extend, owner);
         if (!presses) return;
-        const left = steps < 0;
-        if (field) {
-            extendTextSelection(field, presses, left);
-            return;
-        }
-        const direction = left ? "ArrowLeft" : "ArrowRight";
-        for (let i = 0; i < presses && managerPatch === active && spaceGesture; i++) {
-            if (extend) sendChord(input, specialKeys[direction], [shiftCode]);
-            else active.original.call(active.manager, direction, false);
-        }
+        const caret = previewCaret ?? typed.length;
+        const anchor = selectionAnchor ?? caret;
+        if (owner === typingTarget && selectLocal(owner, anchor, caret)) return;
+        if (sendArrows(active, owner, presses, steps < 0, extend)) syncGesturePreview(owner, anchor, caret);
     }
 
     function resetOnOutsidePointer(event) {
@@ -1654,7 +1801,9 @@
         const component = managerPatch?.component;
         if (!event.cancelable || !hit ||
             !component?.m_keyboardDiv?.contains(hit) || !isQwerty(component) ||
-            typeof component.TypeKey !== "function" || !syncTypingTarget(managerPatch?.manager)) return;
+            typeof component.TypeKey !== "function") return;
+        const owner = selectionOwner();
+        if (!owner) return;
         const layer = state(component);
         if (layer.ctrl || layer.alt) return;
 
@@ -1662,7 +1811,7 @@
         event.preventDefault();
         event.stopPropagation();
         spaceGesture = {
-            hit, component, pointer, id: pointer ? point.pointerId : point.identifier,
+            hit, component, owner, pointer, id: pointer ? point.pointerId : point.identifier,
             x: point.clientX, y: point.clientY, anchorX: point.clientX, axis: null,
             selecting: Boolean(shiftTarget || event.shiftKey || component.state.toggleStates?.Shift),
             shiftTarget,
@@ -1685,9 +1834,9 @@
                 const key = touch.target.closest?.(keyHitSelector)?.dataset.key;
                 return key?.length === 1 && key !== " ";
             })) {
-            const originalTarget = typingTarget;
+            const originalTarget = gesture.owner;
             clearSpaceGesture();
-            if (originalTarget && originalTarget === syncTypingTarget(managerPatch.manager)) {
+            if (originalTarget && originalTarget === selectionOwner()) {
                 gesture.component.TypeKey(gesture.hit);
             }
             return;
@@ -1748,7 +1897,7 @@
         }
         if (event.type === "touchend" || event.type === "pointerup") {
             clearSpaceGesture();
-            if (!gesture.axis) gesture.component.TypeKey(gesture.hit);
+            if (!gesture.axis && gesture.owner === selectionOwner()) gesture.component.TypeKey(gesture.hit);
         }
     }
 
@@ -2129,13 +2278,28 @@
     }
 
     function refreshKeyboardGraphics(keyboard, layer) {
-        if (!layer || (layer.graphicsKeyboard === keyboard && layer.graphicsRows === layer.splitRows &&
-            layer.graphicsLayout === layer.layoutCache)) return;
+        if (!layer || !keyboard?.isConnected) return false;
+        if (!keyboard.matches(board)) {
+            // Steam can keep the grid element when switching to another input method.
+            if (layer.graphicsKeyboard === keyboard) {
+                layer.graphicsKeyboard = undefined;
+                keyboard.removeAttribute(layoutAttribute);
+                applySplitGeometry(keyboard, null);
+                keyboard.querySelectorAll(`[${hideIcon}], [${splitIcon}]`).forEach(icon => icon.remove());
+            }
+            return false;
+        }
+        if (layer.graphicsKeyboard === keyboard && layer.graphicsRows === layer.splitRows &&
+            layer.graphicsLayout === layer.layoutCache && layer.graphicsMode === layer.rendered) return true;
         applySplitGeometry(keyboard, layer.splitRows);
+        if (layer.rendered) keyboard.setAttribute(layoutAttribute, layer.rendered);
+        else keyboard.removeAttribute(layoutAttribute);
         syncKeyIcons(keyboard, !!layer.splitRows);
         layer.graphicsKeyboard = keyboard;
         layer.graphicsRows = layer.splitRows;
         layer.graphicsLayout = layer.layoutCache;
+        layer.graphicsMode = layer.rendered;
+        return false;
     }
 
     function sharedWindow() {
@@ -2338,13 +2502,6 @@
                     watchManager(component);
                     showControls(keyboard);
                 }
-                if (qwerty && layer?.rendered) {
-                    if (keyboard.getAttribute(layoutAttribute) !== layer.rendered) {
-                        keyboard.setAttribute(layoutAttribute, layer.rendered);
-                    }
-                } else {
-                    keyboard?.removeAttribute(layoutAttribute);
-                }
                 trackSpaceBands(qwerty ? keyboard : undefined, layer);
                 if (keyboard && layer && (layer.ctrl || layer.alt || layer.marked)) {
                     keyboard.querySelector(`[data-key="${ctrl}"][data-key-row]`)?.toggleAttribute(heldAttribute, layer.ctrl);
@@ -2359,7 +2516,26 @@
                 refreshFrame = 0;
                 refreshComponent = undefined;
             };
+            const controlsReady = (component, keyboard, layer) => {
+                if (keyboardComponent !== component || focusKeyboard !== keyboard ||
+                    layer.ctrl || layer.alt || layer.marked) return false;
+                if (managerPatch?.component !== component ||
+                    managerPatch.manager !== component.props.VirtualKeyboardManager) return false;
+                if (typingPreview && !typingTarget && !externalPreview) return false;
+                if (!typingPreview && !typingSettings.split_available) return true;
+                return toolbarRoot === keyboard && toolbarRow?.parentElement === keyboard.parentElement;
+            };
             const queueLayerRefresh = component => {
+                // Commit the grid before Steam's first paint, even when React renders inside a frame.
+                // Keep measurements, editor reads and the toolbar out of the commit.
+                const keyboard = component.m_keyboardDiv;
+                const layer = stateFor.get(component);
+                try {
+                    const unchanged = refreshKeyboardGraphics(keyboard, layer);
+                    if (unchanged && controlsReady(component, keyboard, layer)) return;
+                } catch {
+                    // Retry in the scheduled refresh if Steam is still building the keyboard.
+                }
                 refreshComponent = component;
                 if (refreshFrame) return;
                 refreshFrame = requestAnimationFrame(() => {
@@ -2565,7 +2741,11 @@
             attachCandidate?.contains(target) ||
             Array.prototype.some.call(addedNodes, node => node.matches?.(previewBoard) ||
                 node.querySelector?.(previewBoard)));
-        if (lostCandidate || keyboardChanged) attachFrame = requestAnimationFrame(() => {
+        if (!lostCandidate && !keyboardChanged) return;
+        // Mutation delivery follows Steam's commit. Waiting for the next frame here can
+        // expose the original rows before the custom layout gets its first render.
+        attach();
+        if (!patch && attachCandidate) attachFrame = requestAnimationFrame(() => {
             attachFrame = 0;
             attach();
         });

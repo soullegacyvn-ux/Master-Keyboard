@@ -115,6 +115,8 @@ test('sensitive labels suppress plain-text previews while ordinary numeric field
     for (const hints of [
         { name: 'otp', inputMode: 'numeric' }, { id: 'accountPin' }, { id: 'userOTPField' },
         { 'aria-label': 'Enter PIN' }, { placeholder: 'Verification code' }, { title: 'Card CVV' },
+        { 'aria-label': 'Nhập mật khẩu' }, { placeholder: 'Mã xác thực' }, { title: 'Mã xác minh' },
+        { autocomplete: 'transaction-amount' }, { name: 'accountPassphrase' },
         { 'aria-labelledby': 'heading prompt' }, { labels: [{ textContent: 'Security code' }] },
     ]) {
         const field = Object.assign(textEditor(), hints, { getAttribute: name => hints[name] ?? null });
@@ -132,6 +134,17 @@ test('sensitive labels suppress plain-text previews while ordinary numeric field
         field.getAttribute = attr => attr === 'name' ? name : null;
         assert.equal(setup(field, validProps).preview()[0], '123');
     }
+});
+
+test('sensitive web component hosts and shadow-root labels hide the nested editor', () => {
+    const inner = textEditor();
+    const host = Object.assign(textEditor(), { localName: 'otp-input', shadowRoot: { activeElement: inner } });
+    const keyboard = setup(host, validProps);
+    assert.equal(keyboard.preview(), null);
+    host.localName = 'search-box';
+    inner.getAttribute = name => name === 'aria-labelledby' ? 'title' : null;
+    inner.getRootNode = () => ({ getElementById: () => ({ textContent: 'Mật khẩu' }) });
+    assert.equal(keyboard.preview(), null);
 });
 
 test('public fields provide existing text and selection before typing and follow destination changes', () => {
@@ -358,19 +371,19 @@ test('a second thumb commits a pending Space exactly once, excluding swipes and 
     const component = { TypeKey(key) { typed.push(key); } };
     const sandbox = {
         typingSettings: { space_cursor_swipe: true }, typingPreview: true, previewDismissed: false,
-        managerPatch: { component }, isQwerty: () => true, typingTarget: field, syncTypingTarget: () => field,
+        managerPatch: { component }, isQwerty: () => true, typingTarget: field, selectionOwner: () => field,
     };
     const start = runInNewContext(functions + '\nstartSpaceTouch', sandbox);
     const second = { identifier: 2, target: { closest: selector =>
         selector === '[data-key][data-key-row]' ? { dataset: { key: 'a' } } : null } };
     const event = { changedTouches: [second], touches: [{ identifier: 1 }, second] };
     for (const extra of [{}, { axis: 'horizontal' }, { axis: 'vertical' }, { selecting: true }]) {
-        sandbox.spaceGesture = { hit, component, ...extra };
+        sandbox.spaceGesture = { hit, component, owner: field, ...extra };
         start(event);
         assert.equal(sandbox.spaceGesture, undefined);
     }
-    sandbox.spaceGesture = { hit, component };
-    sandbox.syncTypingTarget = () => ({});
+    sandbox.spaceGesture = { hit, component, owner: field };
+    sandbox.selectionOwner = () => ({});
     start(event);
     assert.deepEqual(typed, [hit]);
 });

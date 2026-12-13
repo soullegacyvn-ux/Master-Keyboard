@@ -904,12 +904,25 @@ TYPING_TOUCH_SETUP = r"""(enabled => {
 THEME_IMAGE_URLS = r"""(async styles => {
     // Large raster values in inherited CSS variables are repeatedly parsed by Steam's renderer.
     const urls = new Map();
+    const warm = [];
+    let remainingPixels = 1024 * 1024;
     const raster = /url\(\s*(["']?)(data:(image\/(?:png|jpeg|webp|gif|avif));base64,([a-z\d+/=]{4096,}))\1\s*\)/gi;
     const compact = styles.replace(raster, (original, quote, data, mime, encoded) => {
         if (!urls.has(data)) {
             try {
-                const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
-                urls.set(data, URL.createObjectURL(new Blob([bytes], { type: mime })));
+                const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(encoded)
+                    : Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+                const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+                urls.set(data, url);
+                // Warm the small keycap PNGs together. Larger artwork can load on demand.
+                if (mime === "image/png" && warm.length < 8 && bytes.length <= 128 * 1024) {
+                    const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                    const pixels = header.getUint32(16) * header.getUint32(20);
+                    if (pixels > 0 && pixels <= remainingPixels) {
+                        warm.push(url);
+                        remainingPixels -= pixels;
+                    }
+                }
             } catch {
                 return original;
             }
@@ -919,15 +932,22 @@ THEME_IMAGE_URLS = r"""(async styles => {
     const assets = [...urls.values()];
     if (!assets.length) return [styles, []];
 
-    // Keep the embedded assets if Steam's page does not permit local object URLs.
-    const probe = new Image();
-    probe.src = assets[0];
+    // Probe with a tiny image if this theme has only large or unmeasured artwork.
+    const probe = !warm.length && URL.createObjectURL(new Blob([
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>',
+    ], { type: "image/svg+xml" }));
+    if (probe) warm.push(probe);
     let timer;
     const supported = await Promise.race([
-        probe.decode().then(() => true, () => false),
-        new Promise(resolve => { timer = setTimeout(() => resolve(false), 500); }),
+        Promise.all(warm.map(async url => {
+            const image = new Image();
+            image.src = url;
+            await image.decode();
+        })).then(() => true, () => false),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), 200); }),
     ]);
     clearTimeout(timer);
+    if (probe) URL.revokeObjectURL(probe);
     if (supported) return [compact, assets];
     for (const asset of assets) URL.revokeObjectURL(asset);
     return [styles, []];
@@ -1685,12 +1705,23 @@ class Plugin:
                 return None
         except OSError:
             return None
-        codex = runtime / "master-keyboard-codex.sock"
-        preview = await self._read_external_preview(codex, uid)
-        if preview is not None:
+        # Remember only which provider answered. Never retain text, paths or a
+        # socket between edits. A background app can stall for a full timeout.
+        first_browser = getattr(self, "prefer_browser_preview", False)
+        for browser in (first_browser, not first_browser):
+            if not self.settings["enabled"] or not self.settings["typing_preview"]:
+                return None
+            provider = registered_browser_preview(runtime, uid) if browser else runtime / "master-keyboard-codex.sock"
+            if provider is None:
+                continue
+            preview = await self._read_external_preview(provider, uid)
+            if preview is None:
+                continue
+            if browser and registered_browser_preview(runtime, uid) != provider:
+                return None
+            self.prefer_browser_preview = browser
             return preview
-        browser = registered_browser_preview(runtime, uid)
-        return await self._read_external_preview(browser, uid) if browser is not None else None
+        return None
 
     async def get_steam_web_preview(self):
         if (not self.settings["enabled"] or not self.settings["typing_preview"]
@@ -1726,8 +1757,8 @@ class Plugin:
                             return None
                         value = bounded_preview(await evaluate(page, 3, f"({script})({json.dumps(url)})",
                                                                context_id=context_id))
-                    if value is not None and self.settings["enabled"] and self.settings["typing_preview"]:
-                        if await evaluate(trusted, 2, STEAM_WEB_TARGET) == active:
+                    if value is not None and await evaluate(trusted, 2, STEAM_WEB_TARGET) == active:
+                        if self.settings["enabled"] and self.settings["typing_preview"]:
                             return value
             return None
         except (OSError, TypeError, ValueError, RuntimeError, aiohttp.ClientError):

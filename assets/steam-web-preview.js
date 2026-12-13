@@ -2,13 +2,43 @@ expectedURL => {
     if (window.top !== window || location.href !== expectedURL ||
         document.visibilityState !== "visible" || !document.hasFocus()) return null;
 
-    const field = document.activeElement;
-    const allowedType = ["text", "search", "email", "url", "tel"];
-    if (!(field instanceof HTMLTextAreaElement) &&
-        !(field instanceof HTMLInputElement && allowedType.includes(field.type))) return null;
-    if (["none", "numeric", "decimal"].includes(field.inputMode)) return null;
-    if (!field.isConnected || field.readOnly || field.matches(":disabled, [aria-readonly=true], [aria-disabled=true]") ||
-        field.closest('[hidden], [inert], [aria-hidden="true"]') ||
+    const privateAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[\w-]+|transaction-(?:amount|currency)|webauthn)(?=\s|$)/i;
+    const privateHint = /pass[\s_-]*(?:w(?:or)?d|code|phrase)|one[\s_-]*time|(?:verification|security|auth)[\s_-]*code|credit[\s_-]*card|card[\s_-]*(?:number|holder|expiry|expiration|code)|access[\s_-]*token|api[\s_-]*key|(?:^|[^a-z])(?:otp|pin|cvv|cvc|csc|iban)(?:[^a-z]|$)|mật khẩu|mã xác (?:minh|thực)|contraseña|mot de passe|kennwort/i;
+    const sensitive = value => !!value && privateHint.test(value.slice(0, 256)
+        .replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2"));
+    const blocked = element => {
+        if (!element.isConnected || element.readOnly || ["none", "numeric", "decimal"].includes(element.inputMode) ||
+            element.closest(':disabled, [hidden], [inert], [aria-hidden="true" i], [aria-readonly="true" i], [aria-disabled="true" i]') ||
+            privateAutocomplete.test(element.getAttribute("autocomplete") || "")) return true;
+        for (const name of ["name", "id", "aria-label", "placeholder", "title"]) {
+            if (sensitive(element.getAttribute(name))) return true;
+        }
+        const labels = element.labels;
+        for (let i = 0; i < 8 && labels?.[i]; i++) {
+            if (sensitive(labels[i].textContent)) return true;
+        }
+        const labelledBy = element.getAttribute("aria-labelledby");
+        if (labelledBy) {
+            const root = element.getRootNode();
+            for (const id of labelledBy.slice(0, 256).split(/\s+/, 8)) {
+                const label = root.getElementById(id);
+                if (label && label !== element && sensitive(label.textContent)) return true;
+            }
+        }
+        const form = element.form || element.closest("form");
+        return !!form?.querySelector('input[type="password" i], input[autocomplete~="one-time-code" i], input[autocomplete*="cc-" i]');
+    };
+
+    // Follow only the focused chain in an open web component. Check each host too.
+    let field = document.activeElement;
+    for (let depth = 0; field?.shadowRoot?.activeElement; depth++) {
+        if (depth >= 8 || sensitive(field.localName) || blocked(field)) return null;
+        field = field.shadowRoot.activeElement;
+    }
+    const native = field instanceof HTMLTextAreaElement || (field instanceof HTMLInputElement &&
+        ["text", "search", "email", "url", "tel"].includes(field.type));
+    if (!native && !(field?.isContentEditable && field.hasAttribute("contenteditable"))) return null;
+    if (blocked(field) ||
         field.checkVisibility?.({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true }) === false) return null;
     const box = field.getBoundingClientRect();
     const style = getComputedStyle(field);
@@ -16,28 +46,24 @@ expectedURL => {
         box.left >= innerWidth || box.top >= innerHeight || style.visibility !== "visible" ||
         (style.webkitTextSecurity && style.webkitTextSecurity !== "none")) return null;
 
-    const privateAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-[\w-]+|transaction-(?:amount|currency)|webauthn)(?=\s|$)/i;
-    const privateHint = /passw(?:or)?d|passwd|pass[\s_-]*code|one[\s_-]*time|verification[\s_-]*code|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|access[\s_-]*token|api[\s_-]*key|(?:^|[^a-z])(?:otp|pin|cvv|cvc|csc)(?:[^a-z]|$)/i;
-    const attributes = ["name", "id", "aria-label", "placeholder", "title"];
-    for (const name of attributes) {
-        if (privateHint.test((field.getAttribute(name) || "").slice(0, 256))) return null;
+    let text, anchor, caret;
+    if (native) {
+        text = field.value;
+        const low = field.selectionStart ?? text.length;
+        const high = field.selectionEnd ?? low;
+        const backward = field.selectionDirection === "backward";
+        anchor = backward ? high : low;
+        caret = backward ? low : high;
+    } else {
+        // Never traverse a rich editor's hidden nodes or preview a selection outside it.
+        const child = field.firstChild;
+        if (child?.nodeType !== Node.TEXT_NODE || field.lastChild !== child) return null;
+        const selection = document.getSelection();
+        if (selection?.anchorNode !== child || selection.focusNode !== child) return null;
+        text = child.data;
+        anchor = selection.anchorOffset;
+        caret = selection.focusOffset;
     }
-    if (privateAutocomplete.test(field.autocomplete || "")) return null;
-    for (const label of Array.from(field.labels || []).slice(0, 8)) {
-        if (privateHint.test(label.textContent.slice(0, 256))) return null;
-    }
-    for (const id of (field.getAttribute("aria-labelledby") || "").slice(0, 256).split(/\s+/).slice(0, 8)) {
-        const label = document.getElementById(id);
-        if (label && privateHint.test(label.textContent.slice(0, 256))) return null;
-    }
-    if (field.form?.querySelector('input[type="password"], input[autocomplete~="one-time-code"], input[autocomplete*="cc-"]')) return null;
-
-    const text = field.value;
-    const low = field.selectionStart ?? text.length;
-    const high = field.selectionEnd ?? low;
-    const backward = field.selectionDirection === "backward";
-    const anchor = backward ? high : low;
-    const caret = backward ? low : high;
     let start = Math.max(0, Math.min(caret - 200, text.length - 400));
     let end = Math.min(text.length, start + 400);
     const lowSurrogate = index => {

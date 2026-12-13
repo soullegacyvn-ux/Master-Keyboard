@@ -29,6 +29,8 @@ Switch between Full and Split with the layout icon beside Typing Preview. The Sp
 
 In Gaming Mode, open **Decky → Master Keyboard → Layout & feedback** and turn on **Typing preview**. The **Preview on/off** button at the upper left of the keyboard also controls whether the gestures are available.
 
+Swipe left or right on Space to move the cursor. Hold Shift while swiping to extend the selection. You can also tap a position on the preview or drag across the text to select it. Gestures need an active editor that shares its selection.
+
 The preview shows existing text, edits and selection in supported Steam fields, Steam Web Browser and connected apps such as Master Browser. It stays hidden for empty fields and fields marked as private, including recognized PIN and verification code fields. Plain numeric inputs can still use Preview. When an external app provides no text, press the eye to preview new on-screen keystrokes for that keyboard session. Use this option in non-private fields.
 
 ![Swipe horizontally on Space to move the cursor within your text. Tap Space to type one space.](docs/features/space-swipe.png)
