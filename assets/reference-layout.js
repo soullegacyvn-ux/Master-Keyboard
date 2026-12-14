@@ -913,18 +913,16 @@
         });
     }
 
-    function playKeyEffect(component, target) {
+    function playKeyEffect(component, hit) {
         const name = typingSettings.key_press_effect;
-        if (name === "Standard") return;
-        const hit = target?.closest?.(hitSelector);
-        if (!hit || hit.closest(board) !== component.m_keyboardDiv) return;
-        const cap = hit.querySelector(effectCapSelector);
-        if (!cap) return;
+        if (name === "Standard" || hit.closest(board) !== component.m_keyboardDiv) return;
         const reduced = reduceMotion.matches && !typingSettings.full_key_press_motion;
         if (name === "RGB Underglow") {
             playUnderglow(component.m_keyboardDiv, hit, reduced);
             return;
         }
+        const cap = hit.querySelector(effectCapSelector);
+        if (!cap) return;
         if (name !== "Edge Wave") {
             showKeyEffect(hit, cap, name, reduced);
             return;
@@ -1687,8 +1685,13 @@
         const active = managerPatch;
         const move = (from, to, extend) => {
             const text = typed.slice(Math.min(from, to), Math.max(from, to));
-            let count = 0;
-            for (const glyph of previewGraphemes.segment(text)) count++;
+            // Printable ASCII always advances one grapheme per code unit.
+            let count = text.length;
+            if (/[^ -~]/.test(text)) {
+                const segments = previewGraphemes.segment(text)[Symbol.iterator]();
+                count = 0;
+                while (!segments.next().done) count++;
+            }
             return sendArrows(active, owner, count, to < from, extend);
         };
         let from = prior.caret;
@@ -1762,7 +1765,7 @@
     }
 
     function noteKeyboardTouch(event) {
-        if (event.isTrusted && (event.pointerType === "touch" || event.type.startsWith("touch")) &&
+        if (externalPreview && event.isTrusted && (event.pointerType === "touch" || event.type.startsWith("touch")) &&
             event.target?.closest?.(keyHitSelector) && toolbarRoot?.contains(event.target)) {
             lastKeyboardTouch = performance.now();
         }
@@ -1976,7 +1979,7 @@
         const wrapped = function(key, shift) {
             const hasDeadKey = !!this.m_strDeadKeyPending;
             const send = (text, shiftedKey) => {
-                const touch = performance.now() - lastKeyboardTouch < 220;
+                const touch = externalPreview?.manager === this && performance.now() - lastKeyboardTouch < 220;
                 lastKeyboardTouch = -Infinity;
                 const result = original.call(this, text, shiftedKey);
                 const external = externalPreview;
@@ -2611,15 +2614,18 @@
         if (!keyboard) return;
         let moved = false;
         let replacedCaps = false;
-        const changedLegends = new Set();
+        let changedLegends;
         for (const record of records) {
             const target = record.target;
             if (record.type === "attributes") {
-                if (target.matches?.(keyCapSelector)) updateCapStyle(target.parentElement, target);
-                else if (target.parentElement?.matches(keyCapSelector)) changedLegends.add(target.parentElement);
+                if (target.matches?.(keyCapSelector)) {
+                    updateCapStyle(target.parentElement, target);
+                    continue;
+                }
+                if (target.parentElement?.matches(keyCapSelector)) (changedLegends ??= new Set()).add(target.parentElement);
                 else if (record.attributeName === "src") {
                     const cap = target.closest?.(keyCapSelector);
-                    if (cap) changedLegends.add(cap);
+                    if (cap) (changedLegends ??= new Set()).add(cap);
                 }
                 if (target.matches?.(keyHitSelector)) {
                     const heldFocus = /(?:^|\s)gpfocus(?:\s|$)/.test(record.oldValue ?? "");
@@ -2633,25 +2639,27 @@
                 const cap = target.querySelector(effectCapSelector);
                 updateCapStyle(target, cap);
                 if (cap) {
-                    changedLegends.add(cap);
+                    (changedLegends ??= new Set()).add(cap);
                     replacedCaps = true;
                 }
             } else {
                 const cap = target.closest?.(keyCapSelector);
                 if (cap) {
-                    changedLegends.add(cap);
+                    (changedLegends ??= new Set()).add(cap);
                 } else {
                     for (const node of record.addedNodes) {
                         for (const added of node.querySelectorAll?.(keyCapSelector) ?? []) {
                             updateCapStyle(added.parentElement, added);
-                            changedLegends.add(added);
+                            (changedLegends ??= new Set()).add(added);
                             replacedCaps = true;
                         }
                     }
                 }
             }
         }
-        for (const cap of changedLegends) if (keyboard.contains(cap)) updateLegendStyle(cap);
+        if (changedLegends) {
+            for (const cap of changedLegends) if (keyboard.contains(cap)) updateLegendStyle(cap);
+        }
         if (replacedCaps && keyboardComponent?.m_keyboardDiv === keyboard) {
             const layer = stateFor.get(keyboardComponent);
             if (layer) layer.graphicsKeyboard = undefined;

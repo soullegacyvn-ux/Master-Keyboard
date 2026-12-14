@@ -413,3 +413,27 @@ test('Space swipes step over graphemes and collapse selections without enumerati
     assert.equal(sandbox.previewCaret, null);
     assert.equal(move(1), 0);
 });
+
+test('external selection skips ASCII segmentation and counts composed letters and emoji once', () => {
+    const select = extract(new Set(['selectFromPreview']));
+    for (const [typed, expected] of [['a'.repeat(180), 180], ['a👍o\u0302\u0301👩‍💻', 4]]) {
+        const moves = [];
+        const owner = { value: { text: typed, anchor: 0, caret: 0 } };
+        const move = runInNewContext(select + '\nselectFromPreview', {
+            typed, managerPatch: {}, typingTarget: null,
+            previewGraphemes: {
+                segment(value) {
+                    assert.equal(expected, 4);
+                    return new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(value);
+                },
+            },
+            sendArrows(_active, _owner, count, left, extend) {
+                moves.push({ count, left, extend });
+                return true;
+            },
+            syncGesturePreview() {},
+        });
+        move(owner, 0, typed.length);
+        assert.deepEqual(moves, [{ count: expected, left: false, extend: true }]);
+    }
+});

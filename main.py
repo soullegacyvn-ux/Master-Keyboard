@@ -69,6 +69,9 @@ CHOICES = {
     "key_press_effect": KEY_PRESS_EFFECTS,
 }
 TYPING_SHORTCUTS = ("shift_double_tap_lock", "double_space_period", "sentence_capitalization")
+PANEL_SETTINGS = {"preview_open", "wukong_default_palette"}
+BEHAVIOR_SETTINGS = {*TYPING_SHORTCUTS, "typing_sound", "typing_sound_style", "typing_preview", "split_keyboard",
+                     "key_press_effect", "full_key_press_motion"}
 DEFAULTS = {
     "enabled": False,
     "preview_open": False,
@@ -1142,7 +1145,8 @@ STORE_KEYBOARD_SETUP = r"""((enabled, target) => {
     const browser = view?.m_browserView;
     const ref = view?.m_refKeyboard;
     const current = globalThis[key];
-    if (browser && current?.browser === browser && current.main === main && current.view === view && current.ref === ref) return;
+    if (browser && current?.version === 2 && current.browser === browser && current.main === main &&
+        current.view === view && current.ref === ref) return;
     current?.remove();
     delete globalThis[key];
     const off = browser?.off ?? browser?.removeListener;
@@ -1150,22 +1154,32 @@ STORE_KEYBOARD_SETUP = r"""((enabled, target) => {
         typeof ref?.ShowVirtualKeyboard !== "function") return;
 
     let pending = 0;
+    function canOpen() {
+        return main.BRouteMatch?.("/store") && !main.MenuStore?.IsAnySideMenuVisible?.() &&
+            !view.BIsLoadingURL?.() && view.m_browserView === browser && view.m_refKeyboard === ref &&
+            view.m_gamepadBridge?.BClientManagesVirtualKeyboard?.() &&
+            main.VirtualKeyboardManager?.IsShowingVirtualKeyboard?.Value !== true;
+    }
+    function onBrowserFocus(focused) {
+        if (!focused) clearTimeout(pending);
+    }
     function onFocus(_node, tag, type, mode, requested) {
         clearTimeout(pending);
-        if (!requested || mode === "none" || (tag !== "TEXTAREA" &&
+        if (requested !== true || mode === "none" || (tag !== "TEXTAREA" &&
             (tag !== "INPUT" || !["text", "search", "email", "url", "tel", "number", "password"].includes(type)))) return;
-        if (!main.BRouteMatch?.("/store") || !view.m_gamepadBridge?.BClientManagesVirtualKeyboard?.() ||
-            main.VirtualKeyboardManager?.IsShowingVirtualKeyboard?.Value === true) return;
-        // The Store declares its own keyboard handling. Give it the first chance to open Steam's keyboard.
+        if (!canOpen()) return;
+        // Give Steam the first chance to open. The browser focus event may settle after node focus.
         const focusedURL = view.URL;
+        const initialView = main.GetFocusNavContext?.()?.m_activeBrowserView;
         pending = setTimeout(() => {
-            if (!main.BRouteMatch?.("/store") || main.MenuStore?.IsAnySideMenuVisible?.() ||
-                globalThis.SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance !== main ||
-                target(main) !== view || view.m_refKeyboard !== ref || view.URL !== focusedURL ||
-                !view.m_gamepadBridge?.BClientManagesVirtualKeyboard?.() ||
-                main.VirtualKeyboardManager?.IsShowingVirtualKeyboard?.Value === true) return;
-            const focused = main.GetFocusNavContext?.()?.m_activeBrowserView;
-            if (focused && focused !== view.name) return;
+            if (globalThis.SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance !== main ||
+                target(main) !== view || view.URL !== focusedURL || !canOpen()) return;
+            const focus = main.GetFocusNavContext?.();
+            const active = focus?.BIsActive?.();
+            const focused = focus?.m_activeBrowserView;
+            // Touch may keep the main context active without naming a browser view.
+            // A previously named view disappearing, however, means focus moved away.
+            if (active === false || (focused ? focused !== view.name : initialView || active !== true)) return;
             try {
                 const address = new URL(focusedURL);
                 if (address.protocol === "https:" && address.hostname === "store.steampowered.com") {
@@ -1177,9 +1191,11 @@ STORE_KEYBOARD_SETUP = r"""((enabled, target) => {
         }, 20);
     }
     browser.on("node-has-focus", onFocus);
-    globalThis[key] = { browser, main, view, ref, remove() {
+    browser.on("focus-changed", onBrowserFocus);
+    globalThis[key] = { version: 2, browser, main, view, ref, remove() {
         clearTimeout(pending);
         off.call(browser, "node-has-focus", onFocus);
+        off.call(browser, "focus-changed", onBrowserFocus);
     } };
 })"""
 
@@ -1205,8 +1221,8 @@ async def shared_page(client, url, preset, renderer_enabled):
             const storeSupported = {enabled} && typeof storeView?.on === "function" &&
                 typeof (storeView.off ?? storeView.removeListener) === "function" &&
                 typeof store.m_refKeyboard?.ShowVirtualKeyboard === "function";
-            const storeReady = storeSupported ? storeSetup?.browser === storeView && storeSetup.main === main &&
-                storeSetup.view === store && storeSetup.ref === store.m_refKeyboard : !storeSetup;
+            const storeReady = storeSupported ? storeSetup?.version === 2 && storeSetup.browser === storeView &&
+                storeSetup.main === main && storeSetup.view === store && storeSetup.ref === store.m_refKeyboard : !storeSetup;
             return soundReady && pasteReady && storeReady;
         }})()"""
         if await evaluate(socket, 1, probe):
@@ -1659,9 +1675,13 @@ class Plugin:
             patch.pop("split_keyboard", None)
             patch.pop("key_press_effect", None)
             patch.pop("full_key_press_motion", None)
-        next_settings = {**self.settings, **patch}
-        if next_settings != self.settings:
-            desired = self.theme.stylesheet(self.live_settings(next_settings))
+        changed = {key for key, value in patch.items() if self.settings[key] != value}
+        if changed:
+            next_settings = {**self.settings, **patch}
+            # Sound, controls and effects use the live hook. Reuse the compiled CSS and theme digest.
+            desired = self.desired
+            if changed - BEHAVIOR_SETTINGS - PANEL_SETTINGS:
+                desired = self.theme.stylesheet(self.live_settings(next_settings))
             newly_enabled = next_settings["enabled"] and not self.settings["enabled"]
             had_lock = self.render_lock is not None
             if newly_enabled and not self.acquire_renderer():
@@ -1674,17 +1694,12 @@ class Plugin:
                 raise
             self.settings = next_settings
             self.desired = desired
-            self.change.set()
+            if changed - PANEL_SETTINGS:
+                self.change.set()
         return dict(self.live_settings())
 
     async def paste_gamescope_codex(self):
         return await self._codex_editor_action()
-
-    async def select_all_gamescope_codex(self):
-        return await self._codex_editor_action("select-all")
-
-    async def copy_gamescope_codex(self):
-        return await self._codex_editor_action("copy")
 
     async def editor_shortcut_gamescope_codex(self, action):
         if action not in ("select-all", "copy", "cut", "undo", "redo", "previous-word", "next-word", "delete-word"):

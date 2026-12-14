@@ -1175,9 +1175,9 @@ function MasterBrowserInstall() {
     try {
       const result = await requestCompanionInstall({
         name: "Master Browser",
-        version: "0.1.29",
-        artifact: "https://github.com/soullegacyvn-ux/Master-Browser/releases/download/v0.1.29/Master-Browser-Decky-0.1.29.zip",
-        checksum: "450af04e23200a4a45055229258ee2d345a2aa192855aa786d5968c44c133744",
+        version: "0.1.30",
+        artifact: "https://github.com/soullegacyvn-ux/Master-Browser/releases/download/v0.1.30/Master-Browser-Decky-0.1.30.zip",
+        checksum: "e776cd315fc1b806d739bc678ca1cdfeb3497a0c036783f055b0db96a8add032",
       });
       if (result === "already-installed") setMessage("Master Browser is already installed.");
       if (result === "installed") setMessage("Master Browser installed.");
