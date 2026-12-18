@@ -35,6 +35,7 @@ CEF_WS_TIMEOUT = (
 )
 HEIGHTS = (-20, -16, -12, -8, -4, 0, 4, 8)
 THEME_ASSETS = Path(__file__).parent / "assets/theme"
+STEAM_CLASSES = json.loads((THEME_ASSETS / "steam-classes.json").read_text(encoding="utf-8"))
 SHAPES = json.loads((THEME_ASSETS / "profiles.json").read_text(encoding="utf-8"))
 COLOR_SCHEMES = [
     json.loads((THEME_ASSETS / "peach-slate.json").read_text(encoding="utf-8")),
@@ -244,6 +245,8 @@ KEY_LEGEND_CLASSES = (
     "virtualkeyboard_ShiftedLabel_3FZuk", "virtualkeyboard_InactiveLabel_1lPIY",
     "virtualkeyboard_AltGrLabel_21WhT", "virtualkeyboard_ShiftActive_3fZNQ",
 )
+KEYBOARD_CLASS = "virtualkeyboard_Keyboard_45rH7"
+KEY_CAP_CLASS = "virtualkeyboard_KeyboardKey_2KhPX"
 CONTAINER_UNIT = re.compile(r"(?<![\w.+/=])(\d*\.?\d+)cqi\b")
 
 
@@ -634,6 +637,11 @@ class Theme:
     def __init__(self, folder, available=None, downloaded=None, *, local_wukong_art=None):
         aliases = json.loads((folder / "class-aliases.json").read_text(encoding="utf-8"))
         self.aliases = aliases
+        # Keep preview markup and signed theme sheets independent of the Steam build.
+        # Expand only the live selectors, after optimizing the original :has() rules.
+        self.live_classes = {
+            old: f":is(.{old},.{STEAM_CLASSES[name]})" for name, old in aliases.items()
+        }
         self.profiles = SHAPES if available is None else {shape: SHAPES[shape] for shape in available}
         downloaded = downloaded or {}
         files = {
@@ -828,6 +836,7 @@ class Theme:
         if not settings["enabled"]:
             return "", ""
         css = optimize_live_css(self.render_css(settings), self.aliases)
+        css = CLASS_SELECTOR.sub(lambda match: self.live_classes.get(match[1], match[0]), css)
         return css, hashlib.sha256(css.encode()).hexdigest()
 
     def preview(self, settings, show_focus=True):
@@ -1324,11 +1333,18 @@ class Plugin:
         self.render_lock = None
         if self.settings["enabled"] and not self.acquire_renderer():
             self.settings["enabled"] = False
-        cap_class = self.theme.aliases["virtualkeyboard_KeyboardKey_2KhPX"]
+        cap_class = self.theme.aliases[KEY_CAP_CLASS]
         legend_classes = [self.theme.aliases[name] for name in KEY_LEGEND_CLASSES]
+        steam_keys = {
+            "board": STEAM_CLASSES[KEYBOARD_CLASS],
+            "cap": STEAM_CLASSES[KEY_CAP_CLASS],
+            "states": [STEAM_CLASSES[name] for name in CAP_STYLE_CLASSES],
+            "legends": [STEAM_CLASSES[name] for name in KEY_LEGEND_CLASSES],
+        }
         self.reference_script = (
             (assets / "reference-layout.js").read_text(encoding="utf-8")
             .replace('"__MK_BACKEND_NAME__"', json.dumps(PLUGIN_NAME))
+            .replace('"__MK_STEAM_KEYS__"', json.dumps(steam_keys))
             .replace('"__MK_KEY_CAP_CLASS__"', json.dumps(cap_class))
             .replace('["__MK_CAP_STYLE_CLASSES__"]', json.dumps([self.theme.aliases[name] for name in CAP_STYLE_CLASSES]))
             .replace('["__MK_EFFECT_LEGEND_HINTS__"]', json.dumps(legend_classes[:3]))

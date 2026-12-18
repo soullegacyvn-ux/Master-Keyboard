@@ -73,14 +73,25 @@
     const capSelector = ":first-child";
     const keyHitSelector = "[data-key][data-key-row]";
     const hitSelector = `[role="gridcell"] > ${keyHitSelector}`;
-    const keyCapSelector = `.${CSS.escape("__MK_KEY_CAP_CLASS__")}`;
-    const effectCapSelector = `:scope > ${keyCapSelector}`;
-    const [capTouchClass, capToggleClass, capOneShotClass] = ["__MK_CAP_STYLE_CLASSES__"];
-    const legendClasses = ["__MK_EFFECT_LEGEND_HINTS__"];
-    const [shiftedLegend, inactiveLegend, altGrLegend] = legendClasses;
-    const shiftActiveClass = "__MK_SHIFT_ACTIVE_CLASS__";
-    const legendHints = legendClasses.map(name => `.${CSS.escape(name)}`).join(", ");
-    const effectLegendSelector = `:scope > span:not(${legendHints}):not(:has(svg, img))`;
+    const legacyKeys = {
+        cap: "__MK_KEY_CAP_CLASS__",
+        states: ["__MK_CAP_STYLE_CLASSES__"],
+        legends: [...["__MK_EFFECT_LEGEND_HINTS__"], "__MK_SHIFT_ACTIVE_CLASS__"],
+    };
+    const steamKeys = "__MK_STEAM_KEYS__";
+    let keyCapSelector, effectCapSelector, effectLegendSelector;
+    let capTouchClass, capToggleClass, capOneShotClass;
+    let shiftedLegend, inactiveLegend, altGrLegend, shiftActiveClass;
+    // Select once when Steam mounts the keyboard, never during a keystroke.
+    function useKeyClasses(keyboard) {
+        const keys = steamKeys.board && keyboard.classList.contains(steamKeys.board) ? steamKeys : legacyKeys;
+        keyCapSelector = `.${CSS.escape(keys.cap)}`;
+        effectCapSelector = `:scope > ${keyCapSelector}`;
+        [capTouchClass, capToggleClass, capOneShotClass] = keys.states;
+        [shiftedLegend, inactiveLegend, altGrLegend, shiftActiveClass] = keys.legends;
+        const hints = keys.legends.slice(0, 3).map(name => `.${CSS.escape(name)}`).join(", ");
+        effectLegendSelector = `:scope > span:not(${hints}):not(:has(svg, img))`;
+    }
     const effectAttribute = "data-mk-key-effect";
     const effectHostAttribute = "data-mk-key-effect-host";
     const flashLegendAttribute = "data-mk-key-flash-legend";
@@ -1027,13 +1038,21 @@
             const props = manager?.m_ActiveElementProps;
             const validate = props?.BIsElementValidForInput;
             const owner = manager?.m_ownerWindow;
-            if (!owner || (typeof validate === "function" && !validate.call(props))) return null;
+            if (!owner) return null;
             const instance = manager.m_Instance;
             if (instance?.BRouteMatch?.("/gameapiosk")) return null;
             const localInline = instance?.BrowserWindow === owner && !instance.BRouteMatch?.("/keyboard") &&
                 manager.IsShowingVirtualKeyboard?.Value === true;
             if (typeof validate !== "function" && !localInline) return null;
             let field = owner.document?.activeElement;
+            if (typeof validate === "function" && !validate.call(props)) {
+                // Opening Steam Search can replace the header input while its old ref still owns
+                // the keyboard. Only follow the focused native search field on that route.
+                if (!localInline || props.onTextEntered || field?.localName !== "input" ||
+                    field.type !== "search" || field.ownerDocument !== owner.document ||
+                    !instance.BRouteMatch?.("/search") || !owner.document.hasFocus?.() ||
+                    !field.matches?.(":focus")) return null;
+            }
             if (localInline && (!field || field === owner.document.body)) {
                 const tree = instance.GetFocusNavContext?.()?.m_LastActiveFocusNavTree;
                 if (tree?.Window === owner && tree.BIsActiveFocus?.() && tree.BUseVirtualFocus?.() === false) {
@@ -2684,8 +2703,9 @@
         let hasDual = false;
         let hasShifted = false;
         for (const legend of cap.children) {
-            const isShifted = legend.classList.contains(shiftedLegend);
-            hasShifted ||= isShifted && legend.classList.contains(shiftActiveClass);
+            const active = legend.classList.contains(shiftActiveClass);
+            const isShifted = active || legend.classList.contains(shiftedLegend);
+            hasShifted ||= active;
             const images = [];
             let directSvg = false;
             let directImage = false;
@@ -2722,6 +2742,7 @@
         });
         focusKeyboard = keyboard;
         if (keyboard) {
+            useKeyClasses(keyboard);
             keyboard.toggleAttribute(focusAttribute, !!keyboard.querySelector("[data-key-row].gpfocus"));
             for (const cap of keyboard.querySelectorAll(`${hitSelector} > ${keyCapSelector}`)) {
                 updateCapStyle(cap.parentElement, cap);

@@ -27,6 +27,20 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         plugin.change = asyncio.Event()
         self.write = self.enterContext(patch.object(keyboard, "write_settings"))
 
+    def test_live_theme_supports_both_steam_keyboards_and_preserves_cap_optimization(self):
+        css, _ = self.plugin.desired
+        self.assertEqual(set(self.plugin.theme.aliases), set(keyboard.STEAM_CLASSES))
+        self.assertIn(".DefaultTheme:is(._45rH7-kY4P2uVEb3TxZhm,.cpMYQEmzrwE-)", css)
+        self.assertIn(":is(._2KhPXikozxMpbIRo_6jPxW,.XAg5S4OXHfs-)", css)
+        self.assertIn("[data-mk-cap-pressed][data-key-row]", css)
+
+    def test_offline_preview_keeps_its_original_selectors(self):
+        html = self.plugin.theme.preview(self.plugin.live_settings())
+        self.assertIn(".DefaultTheme._45rH7-kY4P2uVEb3TxZhm", html)
+        self.assertIn("._2KhPXikozxMpbIRo_6jPxW", html)
+        self.assertNotIn("cpMYQEmzrwE-", html)
+        self.assertNotIn("XAg5S4OXHfs-", html)
+
     async def test_hook_preferences_reuse_live_css_and_still_notify_steam(self):
         plugin = self.plugin
         desired = plugin.desired

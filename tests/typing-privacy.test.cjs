@@ -209,6 +209,36 @@ test('Steam inline keyboard can use the active native focus tree when document f
     assert.equal(keyboard.preview(), null);
 });
 
+test('Steam Search follows only the focused native search input when its header ref is stale', () => {
+    const field = textEditor('search', '', 'steam');
+    const props = { BIsElementValidForInput: () => false };
+    const keyboard = setup(field, props);
+    const owner = keyboard.manager.m_ownerWindow;
+    field.ownerDocument = owner.document;
+    let route = '/search';
+    keyboard.manager.m_Instance = { BrowserWindow: owner, BRouteMatch: path => path === route };
+    keyboard.manager.IsShowingVirtualKeyboard = { Value: true };
+    owner.document.hasFocus = () => true;
+    field.matches = selector => selector === ':focus';
+    assert.deepEqual(Array.from(keyboard.preview()), ['steam', 5, 5]);
+    for (route of ['/home', '/keyboard', '/gameapiosk']) assert.equal(keyboard.preview(), null);
+    route = '/search';
+    props.onTextEntered = () => {};
+    assert.equal(keyboard.preview(), null);
+    delete props.onTextEntered;
+    field.type = 'text';
+    assert.equal(keyboard.preview(), null);
+    field.type = 'search';
+    field.style.webkitTextSecurity = 'disc';
+    assert.equal(keyboard.preview(), null);
+    field.style.webkitTextSecurity = 'none';
+    field.matches = () => false;
+    assert.equal(keyboard.preview(), null);
+    field.matches = () => true;
+    owner.document.hasFocus = () => false;
+    assert.equal(keyboard.preview(), null);
+});
+
 test('focus loss removes the preview box without leaving a status message', () => {
     let visible = true;
     const strip = { remove: () => { visible = false; } };
