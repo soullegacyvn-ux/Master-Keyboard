@@ -267,6 +267,14 @@ async function exercise(wc, mode, split) {
         await end();
         const result = await check(9, 9, "two thumbs", "Alpha   a tango");
         assert.deepEqual(result.typed, [" ", " ", "a"]);
+        // An editor can be reused for verification without a focus change or an input event.
+        const settle = () => run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
+        await settle();
+        await run('document.querySelector("input").autocomplete = "one-time-code"');
+        await settle();
+        const hidden = await snapshot();
+        assert.ok(hidden.focus, "the editor retained focus");
+        assert.equal(hidden.preview, undefined, "stale preview cleared on a sensitive field");
     }
     if (mode === "editable") {
         // Some Gamescope clients deliver touchscreen motion as a mouse drag.

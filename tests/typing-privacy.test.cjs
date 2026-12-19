@@ -49,6 +49,7 @@ function setup(field, props, previewStrip = null) {
         externalPreview: undefined,
         performance: { now: () => 100 },
         AbortController,
+        MutationObserver: class { observe() {} disconnect() {} },
         Node: { TEXT_NODE: 3 },
         typingSettings: { sentence_capitalization: true },
         previewId: 'masterkeyboard-typing-preview',
@@ -81,6 +82,19 @@ function setup(field, props, previewStrip = null) {
 }
 
 const validProps = { BIsElementValidForInput: () => true };
+
+test('an editor locked while focused immediately bypasses smart typing', () => {
+    for (const flag of ['readOnly', 'disabled']) {
+        const field = textEditor('text', '', 'example');
+        const keyboard = setup(field, validProps);
+        assert.equal(keyboard.preview()[0], 'example');
+        field[flag] = true;
+        keyboard.manager.HandleVirtualKeyDown('a', false);
+        assert.equal(keyboard.smartCount(), 0);
+        assert.deepEqual(keyboard.sent, ['a']);
+        assert.equal(keyboard.preview(), null);
+    }
+});
 
 test('unknown external targets forward raw keys and paste without storing preview text', () => {
     for (const [field, props] of [[null, null], [textEditor(), null], [null, validProps]]) {

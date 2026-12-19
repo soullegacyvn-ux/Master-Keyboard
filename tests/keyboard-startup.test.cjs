@@ -76,7 +76,7 @@ const names = new Set(["state", "stateFor", "attach", "observer", "attachCandida
 const hooks = statements.filter(node => names.has(node.name?.text ??
     node.declarationList?.declarations[0]?.name.text)).map(node => node.getText(source)).join("\n");
 
-function steam() {
+function steam(previewDismissed = false) {
     const frames = [], paint = [], manager = {};
     let grid;
     class Keyboard {
@@ -101,7 +101,8 @@ function steam() {
             layer.splitRows = layer.layoutCache.rows ??= [];
             return layer.layoutCache;
         },
-        typingSettings: { split_available: true }, typingPreview: true, typingTarget: {},
+        typingSettings: { split_available: true }, typingPreview: true, previewDismissed,
+        typingTarget: previewDismissed ? null : {}, externalPreview: undefined,
         syncKeyIcons() { paint.push("icons"); },
         trackKeyFocus(keyboard) { env.focusKeyboard = keyboard; },
         watchManager(component) { env.managerPatch = { component, manager }; },
@@ -151,6 +152,15 @@ test("First attachment and subsequent mounts set Split before a frame, without l
         assert.equal(frames.length, 0);
         assert.equal(paint.length, 2 * count);
     }
+});
+
+test("Dismissing preview stops toolbar refreshes on every keystroke without a target", () => {
+    const { open, paint, frames, frame } = steam(true);
+    const { keyboard } = open();
+    frame();
+    for (let i = 0; i < 100; i++) keyboard.forceUpdate();
+    assert.equal(frames.length, 0);
+    assert.deepEqual(paint, ["icons", "toolbar"]);
 });
 
 test("A delayed Steam component gets one retry and switching layouts clears Split immediately", () => {

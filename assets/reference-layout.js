@@ -1108,6 +1108,13 @@
                 if (target.isContentEditable) {
                     target.ownerDocument.addEventListener("selectionchange", queuePreviewUpdate, options);
                 }
+                // Steam can reuse the focused editor for a private prompt without sending input or blur.
+                // Watch only this editor and coalesce changes with its next preview frame.
+                const privacy = new MutationObserver(queuePreviewUpdate);
+                privacy.observe(target, { attributeFilter: ["type", "autocomplete", "readonly", "disabled",
+                    "contenteditable", "name", "id", "aria-label", "aria-labelledby", "placeholder",
+                    "title", "style", "class"] });
+                options.signal.addEventListener("abort", () => privacy.disconnect(), { once: true });
             }
         }
         typingTargetProps = target ? manager.m_ActiveElementProps : undefined;
@@ -1420,6 +1427,7 @@
                     }
                     updatePreviewToggle();
                     showPreview();
+                    if (previewDismissed && smartTypingEnabled()) queuePreviewUpdate();
                 });
                 row.appendChild(toolbarPreviewButton);
             }
@@ -2018,6 +2026,7 @@
             if (!active?.m_keyboardDiv?.isConnected || this.IsShowingVirtualKeyboard?.Value === false ||
                 !isQwerty(active) || state(active).secondary ||
                 hasDeadKey || !smartTypingEnabled() || !typingTarget?.isConnected ||
+                typingTarget.disabled || typingTarget.readOnly ||
                 this.m_ActiveElementProps !== typingTargetProps ||
                 this.m_ownerWindow?.document?.activeElement !== typingTarget ||
                 (typingTarget.localName === "input" && !previewInputTypes.has(typingTarget.type)) ||
@@ -2543,7 +2552,7 @@
                     layer.ctrl || layer.alt || layer.marked) return false;
                 if (managerPatch?.component !== component ||
                     managerPatch.manager !== component.props.VirtualKeyboardManager) return false;
-                if (typingPreview && !typingTarget && !externalPreview) return false;
+                if (typingPreview && !previewDismissed && !typingTarget && !externalPreview) return false;
                 if (!typingPreview && !typingSettings.split_available) return true;
                 return toolbarRoot === keyboard && toolbarRow?.parentElement === keyboard.parentElement;
             };
