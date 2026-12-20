@@ -736,7 +736,7 @@
             waveRectsUntil = now + waveRectLifetime;
         }
         const cached = underglowTracks.get(hit);
-        if (cached) return cached;
+        if (cached?.reduced === reduced) return cached;
 
         const rect = waveRect(hit);
         if (rect.width <= 8 || rect.height <= 7) return;
@@ -750,8 +750,8 @@
         const width = right - left;
         const origin = rect.left + rect.width / 2 - left;
         const x = rect.left + 4;
-        const track = { x, y: rect.top, keyWidth: rect.width - 8, keyHeight: rect.height - 7,
-            left: left - x, width, origin, travel: Math.max(origin, width - origin) + 8 };
+        const track = { x, y: rect.top, reduced, keyWidth: rect.width - 8, keyHeight: rect.height - 7,
+            left: left - x, width, origin, shape: `${width}:${origin}` };
         underglowTracks.set(hit, track);
         return track;
     }
@@ -838,9 +838,33 @@
             const pulse = document.createElement("span");
             pulse.setAttribute(underglowPulseAttribute, direction);
             rail.append(pulse);
-            return animate(pulse, [], { duration: underglowDuration });
+            return pulse;
         });
-        return { layer, rail, animations: [opening, ...pulses], pulses };
+        const animations = [opening, new Animation(), new Animation()];
+        return { layer, rail, animations, pulses, effects: new Map() };
+    }
+
+    function underglowEffects(slot, track) {
+        // Translation and the rail position belong to the key. Pulse timing and taper only
+        // depend on distances to the two edges. Reuse Chromium's parsed keyframes per slot.
+        const { shape, width, origin } = track;
+        const cached = slot.effects.get(shape);
+        if (cached) return cached;
+        const travel = Math.max(origin, width - origin) + 8;
+        const effects = slot.pulses.map((pulse, index) => {
+            const frames = underglowSamples.map(({ offset, radius, opacity, distance }) => {
+                const center = origin + (index ? 1 : -1) * travel * distance;
+                const toEdge = index ? width - center : center;
+                return { offset,
+                    transform: `translateX(${center - underglowRadius}px) scaleX(${radius / underglowRadius})`,
+                    opacity: opacity * Math.min(1, Math.max(0, (toEdge + radius * .5) / radius)),
+                };
+            });
+            return new KeyframeEffect(pulse, frames, { duration: underglowDuration });
+        });
+        if (slot.effects.size >= 6) slot.effects.delete(slot.effects.keys().next().value);
+        slot.effects.set(shape, effects);
+        return effects;
     }
 
     function playUnderglow(keyboard, hit, reduced) {
@@ -875,20 +899,17 @@
             slot.top = top;
         }
         if (slot.track !== track) {
-            layer.style.width = `${track.keyWidth}px`;
-            layer.style.height = `${track.keyHeight}px`;
+            if (slot.track?.keyWidth !== track.keyWidth) layer.style.width = `${track.keyWidth}px`;
+            if (slot.track?.keyHeight !== track.keyHeight) layer.style.height = `${track.keyHeight}px`;
             if (pulses) {
-                Object.assign(rail.style, { left: `${track.left}px`, right: "auto", width: `${track.width}px` });
-                track.frames ??= [-1, 1].map(direction =>
-                    underglowSamples.map(({ offset, radius, opacity, distance }) => {
-                        const center = track.origin + direction * track.travel * distance;
-                        const toEdge = direction < 0 ? center : track.width - center;
-                        return { offset,
-                            transform: `translateX(${center - underglowRadius}px) scaleX(${radius / underglowRadius})`,
-                            opacity: opacity * Math.min(1, Math.max(0, (toEdge + radius * .5) / radius)),
-                        };
-                    }));
-                pulses.forEach((animation, index) => animation.effect.setKeyframes(track.frames[index]));
+                if (!slot.track) rail.style.right = "auto";
+                if (slot.track?.left !== track.left) rail.style.left = `${track.left}px`;
+                if (slot.track?.width !== track.width) rail.style.width = `${track.width}px`;
+                if (slot.track?.shape !== track.shape) {
+                    const effects = underglowEffects(slot, track);
+                    animations[1].effect = effects[0];
+                    animations[2].effect = effects[1];
+                }
             }
             slot.track = track;
         }
@@ -1557,8 +1578,25 @@
         return typingSettings.double_space_period || typingSettings.sentence_capitalization;
     }
 
-    function queuePreviewUpdate() {
+    function samePreviewCaret() {
+        // Chromium can report the caret move one frame after input already painted it.
+        // Only fold that immediate echo into the pending reveal. Never read editor text here.
+        const field = typingTarget;
+        if (!revealCaretFrame || !field || field.ownerDocument?.activeElement !== field ||
+            managerPatch?.manager.m_ActiveElementProps !== typingTargetProps ||
+            selectionAnchor !== null || previewCaret === null) return false;
+        if (!field.isContentEditable) {
+            return field.selectionStart === previewCaret && field.selectionEnd === previewCaret;
+        }
+        const node = field.firstChild;
+        if (node?.nodeType !== Node.TEXT_NODE || node !== field.lastChild) return false;
+        const selection = field.ownerDocument.getSelection();
+        return selection?.isCollapsed && selection.focusNode === node && selection.focusOffset === previewCaret;
+    }
+
+    function queuePreviewUpdate(event) {
         if (!previewUpdateFrame && (previewShown() || (managerPatch && smartTypingEnabled()))) {
+            if (event?.type === "selectionchange" && samePreviewCaret()) return;
             previewUpdateFrame = requestAnimationFrame(() => {
                 previewUpdateFrame = 0;
                 if (previewShown()) showPreview();

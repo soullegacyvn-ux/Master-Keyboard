@@ -73,5 +73,63 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             self.plugin._codex_editor_action.assert_awaited_with(command)
 
 
+    def test_inactive_themes_stay_unloaded_and_shared_sheets_survive_switches(self):
+        reads = []
+        original = Path.read_text
+
+        def observe(path, *args, **kwargs):
+            reads.append(path.name)
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", observe):
+            theme = keyboard.Theme(keyboard.THEME_ASSETS, {"Industrial", "PastelPlush"})
+            settings = {**keyboard.DEFAULTS, "shape": "Industrial"}
+            self.assertEqual(theme.stylesheet(settings), ("", ""))
+            self.assertEqual(reads, ["class-aliases.json"])
+            settings["enabled"] = True
+            first = theme.stylesheet(settings)
+            self.assertNotIn("plush-keycap-art.css", reads)
+            self.assertNotIn("preview.html", reads)
+            reads.clear()
+            self.assertEqual(theme.stylesheet(settings), first)
+            self.assertEqual(reads, [])
+            preview = theme.preview({**settings, "shape": "PastelPlush"})
+            self.assertIn("plush-keycap-art.css", reads)
+            self.assertNotIn("keys.css", reads)
+            self.assertNotIn("industrial-gray.css", theme.sheets)
+            self.assertNotEqual(theme.preview(settings), preview)
+            self.assertEqual(reads.count("preview.html"), 1)
+            self.assertNotIn("plush-keycap-art.css", theme.sheets)
+            self.assertEqual(theme.stylesheet(settings), first)
+
+    def test_failed_theme_switch_leaves_current_styles_ready(self):
+        theme = keyboard.Theme(keyboard.THEME_ASSETS, {"Industrial", "Translucent"})
+        industrial = self.plugin.settings
+        current = theme.stylesheet(industrial)
+        with patch.object(Path, "read_text", side_effect=OSError("unavailable")):
+            with self.assertRaises(OSError):
+                theme.stylesheet({**industrial, "shape": "Translucent"})
+            self.assertEqual(theme.stylesheet(industrial), current)
+
+    async def test_disabled_renderer_sleeps_until_trial_expiry_or_settings_change(self):
+        plugin = self.plugin
+        plugin.reconcile = AsyncMock()
+        plugin.public.trial_pack = {}
+        waits = []
+
+        async def stop_at_wait(coro, delay):
+            coro.close()
+            waits.append(delay)
+            raise asyncio.CancelledError
+
+        with patch.object(keyboard.asyncio, "wait_for", stop_at_wait):
+            for lock, seconds in [(None, 3600), (object(), 3600), (object(), 0.5)]:
+                plugin.render_lock = lock
+                plugin.public.trial_remaining = seconds
+                with self.assertRaises(asyncio.CancelledError):
+                    await plugin.watch()
+        self.assertEqual(waits, [3600, keyboard.POLL_INTERVAL, 0.5])
+        self.assertEqual(plugin.reconcile.await_count, 2)
+
 if __name__ == "__main__":
     unittest.main()

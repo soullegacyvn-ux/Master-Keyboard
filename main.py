@@ -12,7 +12,7 @@ import sys
 import tempfile
 from time import monotonic
 from contextlib import suppress
-from functools import cache
+from functools import cache, cached_property
 from math import radians, tan
 from pathlib import Path
 from urllib.parse import parse_qs, urldefrag, urlsplit
@@ -643,55 +643,61 @@ class Theme:
             old: f":is(.{old},.{STEAM_CLASSES[name]})" for name, old in aliases.items()
         }
         self.profiles = SHAPES if available is None else {shape: SHAPES[shape] for shape in available}
-        downloaded = downloaded or {}
+        self.folder = folder
+        self.downloaded = downloaded or {}
+        self.local_wukong_art = local_wukong_art or folder / "wukong-local-art.css"
+        self.active_shape = None
+        self.sheets = {}
+        self.scheme_rules = {}
+
+    @cached_property
+    def preview_template(self):
+        return unified_preview((self.folder / "preview.html").read_text(encoding="utf-8"))
+
+    def _select_shape(self, shape, profile, profile_sheets):
+        # Keep the active shape and reuse common sheets across switches. Opening a preview
+        # or enabling a theme is the first time we need to load any artwork.
+        if shape == self.active_shape:
+            return
         files = {
             "keys.css", "unified-layout.css", "transparent.css", "background-color.css",
-            "control-accents.css", "focus-fill.css",
+            "control-accents.css", "focus-fill.css", *profile_sheets, *self.arrow_alignment_sheets.get(shape, ()),
         }
-        if (folder / "focus.css").is_file():
+        if (self.folder / "focus.css").is_file():
             files.add("focus.css")
-        if any(shape in self.profiles for shape in self.rt_caps_shapes):
+        if shape in self.rt_caps_shapes:
             files.add("rt-caps-contrast.css")
-        for profile in self.profiles.values():
-            files.update(profile["sheets"])
-        if "Ceramic" in self.profiles:
-            # The purchase still verifies the original slot and signed sheet set.
-            files.update(self.rose_glass_sheets)
-        for shape in self.profiles:
-            files.update(self.arrow_alignment_sheets.get(shape, ()))
         sources = {
-            name: downloaded[name] if name in downloaded else (folder / name).read_text(encoding="utf-8")
-            for name in sorted(files)
+            name: self.downloaded[name] if name in self.downloaded else (self.folder / name).read_text(encoding="utf-8")
+            for name in sorted(files) if name not in self.sheets
         }
-        if "Wukong" in self.profiles:
+        if shape == "Wukong":
             # Cap geometry ships with the client so an older cached purchase
             # supplies the artwork without restoring the older key silhouette.
             for name in ("wukong-console-shape.css", "wukong-engraving.css"):
                 with suppress(OSError, UnicodeError):
-                    sources[name] = (folder / name).read_text(encoding="utf-8")
-            local_wukong_art = local_wukong_art or folder / "wukong-local-art.css"
+                    sources[name] = (self.folder / name).read_text(encoding="utf-8")
             with suppress(OSError, UnicodeError):
-                sources["wukong-local-art.css"] = local_wukong_art.read_text(encoding="utf-8")
-        self.sheets = {
-            name: CLASS_SELECTOR.sub(lambda match: "." + aliases.get(match[1], match[1]), css)
+                sources["wukong-local-art.css"] = self.local_wukong_art.read_text(encoding="utf-8")
+        sheets = {name: sheet for name, sheet in self.sheets.items() if name in files}
+        sheets.update({
+            name: CLASS_SELECTOR.sub(lambda match: "." + self.aliases.get(match[1], match[1]), css)
             for name, css in sources.items()
-        }
-        self.profile_rules = {
-            shape: profile_block_rules(
-                profile["colors"], aliases, tint_artwork=profile.get("tint_artwork", False)
+        })
+        rules = None
+        if shape not in LEGACY_COLOR_SETTINGS and not profile.get("legacy_color_layout"):
+            rules = profile_block_rules(
+                profile["colors"], self.aliases, tint_artwork=profile.get("tint_artwork", False)
             )
-            for shape, profile in self.profiles.items()
-            if shape not in LEGACY_COLOR_SETTINGS and not profile.get("legacy_color_layout")
-        }
-        self.scheme_rules = [
-            (scheme, color_scheme_rules(scheme, aliases)) for scheme in COLOR_SCHEMES
-        ]
-        self.preview_template = unified_preview((folder / "preview.html").read_text(encoding="utf-8"))
+        self.sheets = sheets
+        self.profile_rules = rules
+        self.active_shape = shape
 
     def render_css(self, settings):
         shape = settings["shape"]
         profile = self.profiles[shape]
         profile_sheets = self.rose_glass_sheets if shape == "Ceramic" else profile["sheets"]
+        self._select_shape(shape, profile, profile_sheets)
         names = ["keys.css", *profile_sheets, "unified-layout.css"]
         if shape == "Wukong":
             engraving = "wukong-local-art.css" if "wukong-local-art.css" in self.sheets else "wukong-engraving.css"
@@ -710,17 +716,19 @@ class Theme:
         if shape in self.rt_caps_shapes:
             names.append("rt-caps-contrast.css")
         sheets = [self.sheets[name] for name in names]
-        if shape in self.profile_rules:
-            sheets.append(self.profile_rules[shape])
+        if self.profile_rules:
+            sheets.append(self.profile_rules)
         sheets.append(self.sheets["control-accents.css"])
         legacy_setting = LEGACY_COLOR_SETTINGS.get(shape)
         overrides = settings[legacy_setting] if legacy_setting else settings["style_block_colors"].get(shape, {})
         brightness_by_block = settings["wukong_block_brightness"] if shape == "Wukong" else {}
         active_scheme = None
-        for scheme, rules in self.scheme_rules:
+        for index, scheme in enumerate(COLOR_SCHEMES):
             if all(overrides.get(block, profile["colors"][block]["color"]).casefold() == color
                    and brightness_by_block.get(block, 100) == 100 for block, color in scheme["colors"].items()):
-                sheets.append(rules)
+                if index not in self.scheme_rules:
+                    self.scheme_rules[index] = color_scheme_rules(scheme, self.aliases)
+                sheets.append(self.scheme_rules[index])
                 active_scheme = scheme
                 space_paint = scheme.get("paints", {}).get(" ", ())
                 if any("bands" in layer for layer in space_paint):
@@ -1881,7 +1889,8 @@ class Plugin:
                 with suppress(TimeoutError):
                     delay = POLL_INTERVAL
                     if trial_active:
-                        delay = min(delay, self.public.trial_remaining)
+                        remaining = self.public.trial_remaining
+                        delay = remaining if self.render_lock is None else min(delay, remaining)
                     await asyncio.wait_for(self.change.wait(), delay)
 
     async def reconcile(self, client, css, revision, preset=None):

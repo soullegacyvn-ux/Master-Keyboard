@@ -481,3 +481,52 @@ test('external selection skips ASCII segmentation and counts composed letters an
         assert.deepEqual(moves, [{ count: expected, left: false, extend: true }]);
     }
 });
+
+test('only the unchanged caret echo within the pending reveal frame skips a preview read', () => {
+    const source = extract(new Set(['samePreviewCaret', 'queuePreviewUpdate']));
+    const field = textEditor();
+    const owner = field.ownerDocument = { activeElement: field };
+    field.selectionStart = field.selectionEnd = 4;
+    const manager = { m_ActiveElementProps: validProps };
+    let frames = 0;
+    const sandbox = {
+        previewShown: () => true, managerPatch: { manager }, typingTarget: field, typingTargetProps: validProps,
+        previewUpdateFrame: 0, revealCaretFrame: 5, previewCaret: 4, selectionAnchor: null,
+        requestAnimationFrame() { frames++; return 0; },
+        Node: { TEXT_NODE: 3 },
+    };
+    const queue = runInNewContext(source + '\nqueuePreviewUpdate', sandbox);
+    const change = { type: 'selectionchange' };
+    queue(change);
+    assert.equal(frames, 0);
+    queue({ type: 'input' });
+    queue([{ type: 'attributes' }]);
+    queue({ type: 'select' });
+    field.selectionStart = 1;
+    queue(change);
+    field.selectionEnd = 1;
+    queue(change);
+    field.selectionStart = field.selectionEnd = 4;
+    manager.m_ActiveElementProps = { isPassword: true };
+    queue(change);
+    manager.m_ActiveElementProps = validProps;
+    sandbox.revealCaretFrame = 0;
+    queue(change);
+    assert.equal(frames, 7);
+    sandbox.revealCaretFrame = 5;
+    field.isContentEditable = true;
+    const node = field.firstChild = field.lastChild = { nodeType: 3 };
+    const selection = { isCollapsed: true, focusNode: node, focusOffset: 4 };
+    owner.getSelection = () => selection;
+    queue(change);
+    assert.equal(frames, 7);
+    selection.focusOffset = 2;
+    queue(change);
+    selection.focusOffset = 4;
+    selection.isCollapsed = false;
+    queue(change);
+    selection.isCollapsed = true;
+    field.lastChild = { nodeType: 3 };
+    queue(change);
+    assert.equal(frames, 10);
+});
