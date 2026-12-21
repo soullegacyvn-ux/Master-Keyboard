@@ -9,7 +9,7 @@ const read = filename => readFileSync(join(__dirname, "..", filename), "utf8");
 const loader = read("main.py").match(/THEME_IMAGE_URLS = r"""([\s\S]*?)"""/)[1];
 const square = read("assets/theme/square-textures.css");
 function textures(decode = () => Promise.resolve()) {
-    const probes = [], revoked = [];
+    const probes = [], revoked = [], decoded = [];
     let id = 0;
     const load = runInNewContext(loader, {
         atob, Blob, setTimeout, clearTimeout,
@@ -18,20 +18,22 @@ function textures(decode = () => Promise.resolve()) {
             revokeObjectURL: url => revoked.push(url),
         },
         Image: class {
-            decode() { probes.push(this.src); return decode(this.src); }
+            decode() { decoded.push(this); probes.push(this.src); return decode(this.src); }
         },
     });
-    return { probes, revoked, load };
+    return { probes, revoked, decoded, load };
 }
 
-test("Square prepares every unique keycap together before publishing the theme", async () => {
+test("Square keeps the four decoded keycap images available between openings", async () => {
     let ready;
     const pending = new Promise(resolve => { ready = resolve; });
-    const { probes, revoked, load } = textures(() => pending);
+    const { probes, revoked, decoded, load } = textures(() => pending);
     const result = load(square + square);
     assert.equal(probes.length, 4);
     ready();
-    const [compact, urls] = await result;
+    const [compact, urls, images] = await result;
+    assert.equal(images.length, 4);
+    images.forEach((image, i) => assert.equal(image, decoded[i]));
     assert.deepEqual(Array.from(urls), probes);
     assert.doesNotMatch(compact, /data:image/);
     assert.equal((compact.match(/blob:/g) || []).length, 8);
@@ -41,7 +43,8 @@ test("Square prepares every unique keycap together before publishing the theme",
 test("Blocked or stalled images keep the embedded skin and release all object URLs", async () => {
     for (const decode of [() => Promise.reject(Error("blocked")), () => new Promise(() => {})]) {
         const { probes, revoked, load } = textures(decode);
-        const [css, urls] = await load(square);
+        const [css, urls, images] = await load(square);
+        assert.equal(images.length, 0);
         assert.equal(css, square);
         assert.equal(urls.length, 0);
         assert.deepEqual(revoked, probes);
@@ -57,12 +60,14 @@ test("Preloading excludes large artwork and bounds the decoded pixels for additi
         return "url(data:image/png;base64," + data.toString("base64") + ")";
     }
     const { probes, load } = textures();
-    const [, urls] = await load(image(4096, 4096, 0) + Array.from({ length: 12 },
+    const [, urls, images] = await load(image(4096, 4096, 0) + Array.from({ length: 12 },
         (_, i) => image(512, 512, i)).join(" "));
     assert.equal(urls.length, 13);
+    assert.deepEqual(Array.from(images, im => im.src), probes);
     assert.deepEqual(probes, ["blob:2", "blob:3", "blob:4", "blob:5"]);
     const largeOnly = textures();
-    const [, largeUrls] = await largeOnly.load(image(4096, 4096, 0));
+    const [, largeUrls, largeImages] = await largeOnly.load(image(4096, 4096, 0));
+    assert.equal(largeImages.length, 0);
     assert.deepEqual(Array.from(largeUrls), ["blob:1"]);
     assert.deepEqual(largeOnly.probes, ["blob:2"]);
     assert.deepEqual(largeOnly.revoked, largeOnly.probes);

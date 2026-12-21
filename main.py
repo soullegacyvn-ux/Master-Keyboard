@@ -845,7 +845,10 @@ class Theme:
             return "", ""
         css = optimize_live_css(self.render_css(settings), self.aliases)
         css = CLASS_SELECTOR.sub(lambda match: self.live_classes.get(match[1], match[0]), css)
-        return css, hashlib.sha256(css.encode()).hexdigest()
+        # Refresh an already-open Steam window when the texture loader changes, too.
+        revision = hashlib.sha256(THEME_IMAGE_URLS.encode())
+        revision.update(css.encode())
+        return css, revision.hexdigest()
 
     def preview(self, settings, show_focus=True):
         row_height = self.profiles[settings["shape"]]["height"]
@@ -950,27 +953,31 @@ THEME_IMAGE_URLS = r"""(async styles => {
         return `url("${urls.get(data)}")`;
     });
     const assets = [...urls.values()];
-    if (!assets.length) return [styles, []];
+    if (!assets.length) return [styles, [], []];
 
     // Probe with a tiny image if this theme has only large or unmeasured artwork.
     const probe = !warm.length && URL.createObjectURL(new Blob([
         '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>',
     ], { type: "image/svg+xml" }));
     if (probe) warm.push(probe);
+    // A blob URL alone does not keep a texture ready between keyboard openings.
+    // Retain just the bounded set of small caps for the lifetime of this theme.
+    const images = [];
     let timer;
     const supported = await Promise.race([
         Promise.all(warm.map(async url => {
             const image = new Image();
             image.src = url;
+            if (!probe) images.push(image);
             await image.decode();
         })).then(() => true, () => false),
         new Promise(resolve => { timer = setTimeout(() => resolve(false), 200); }),
     ]);
     clearTimeout(timer);
     if (probe) URL.revokeObjectURL(probe);
-    if (supported) return [compact, assets];
+    if (supported) return [compact, assets, images];
     for (const asset of assets) URL.revokeObjectURL(asset);
-    return [styles, []];
+    return [styles, [], []];
 })"""
 
 
@@ -1011,18 +1018,21 @@ async def style_page(client, url, css, revision, typing_sound, reference_script,
             if (styles === null) return;
             const existing = document.getElementById({style_id});
             const assetsKey = Symbol.for("masterkeyboard.themeImageUrls");
+            const imagesKey = Symbol.for("masterkeyboard.themeImages");
             const previousAssets = existing?.[assetsKey] ?? [];
             if (!{version}) {{
+                delete existing?.[imagesKey];
                 existing?.remove();
                 for (const asset of previousAssets) URL.revokeObjectURL(asset);
                 return;
             }}
             if (!document.head || existing?.dataset.revision === {version}) return;
-            const [contents, assets] = await {THEME_IMAGE_URLS}(styles);
+            const [contents, assets, images] = await {THEME_IMAGE_URLS}(styles);
             const style = existing || document.createElement("style");
             style.id = {style_id};
             style.textContent = contents;
             style[assetsKey] = assets;
+            style[imagesKey] = images;
             style.dataset.revision = {version};
             if (!style.isConnected) document.head.appendChild(style);
             for (const asset of previousAssets) URL.revokeObjectURL(asset);
