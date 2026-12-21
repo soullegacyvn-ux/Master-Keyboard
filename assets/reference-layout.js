@@ -433,7 +433,11 @@
     let toolbarPreviewButton;
     let toolbarSplitButton;
     let controlsFrame = 0;
-    const controlsResize = new ResizeObserver(queueControlsPosition);
+    const controlsHeight = 38;
+    const controlsGap = 6;
+    const controlsResize = new ResizeObserver(positionControls);
+    const controlsDock = new MutationObserver(positionControls);
+    let controlsListeners;
 
     const bandColumns = ["c", "v", "b", "n"];
     const bandStops = [...Array.from({ length: 5 }, (_, index) => `--mk-space-band-${index}`),
@@ -1378,10 +1382,12 @@
 
     function removeControls() {
         controlsResize.disconnect();
+        controlsDock.disconnect();
+        controlsListeners?.abort();
+        controlsListeners = undefined;
         stopExternalPreview();
         cancelAnimationFrame(controlsFrame);
         controlsFrame = 0;
-        toolbarRow?.parentElement?.removeEventListener("transitionend", repositionAfterTransition);
         toolbarRow?.remove();
         toolbarRow = undefined;
         toolbarRoot = undefined;
@@ -1389,27 +1395,64 @@
         toolbarSplitButton = undefined;
     }
 
-    function repositionAfterTransition(event) {
-        if (event.target === toolbarRoot || event.target === toolbarRow?.parentElement) queueControlsPosition();
+    function positionControls() {
+        const root = toolbarRoot;
+        const row = toolbarRow;
+        const host = row?.parentElement;
+        if (!root?.isConnected || !host || root.parentElement !== host) {
+            if (row) row.style.visibility = "hidden";
+            return;
+        }
+        // The Steam panel slides in with a CSS animation. Track only the moving
+        // containers, never the keycap animations, and stop as soon as they settle.
+        const moving = element => element?.getAnimations().some(animation =>
+            animation.playState === "running" && animation.effect?.getTiming().iterations !== Infinity);
+        const bounds = root.getBoundingClientRect();
+        if (!controlsFrame && (moving(root) || moving(host) || moving(host.parentElement))) {
+            controlsFrame = requestAnimationFrame(() => {
+                controlsFrame = 0;
+                positionControls();
+            });
+        }
+        const space = controlsHeight + controlsGap;
+        const above = bounds.top >= space;
+        const left = Math.max(0, bounds.left) + 10;
+        const right = Math.min(innerWidth, bounds.right) - 10;
+        if (bounds.height <= 0 || bounds.top >= innerHeight || bounds.bottom <= 0 || right <= left ||
+            (!above && bounds.bottom + space > innerHeight) || getComputedStyle(root).visibility !== "visible") {
+            row.style.visibility = "hidden";
+            return;
+        }
+        // A clipped inline panel needs the top layer. A top-docked keyboard
+        // needs the same clearance below it, including the taller preview strip.
+        let top = above ? bounds.top - space : bounds.bottom + controlsGap;
+        if (row.hasAttribute("popover")) {
+            row.style.left = `${left}px`;
+            row.style.right = `${innerWidth - right}px`;
+        } else {
+            const parent = row.offsetParent;
+            if (parent) top -= parent.getBoundingClientRect().top + parent.clientTop - parent.scrollTop;
+        }
+        row.style.top = `${top}px`;
+        row.style.visibility = "";
     }
 
-    function queueControlsPosition() {
-        if (!toolbarRow || controlsFrame) return;
-        controlsFrame = requestAnimationFrame(() => {
-            controlsFrame = 0;
-            const root = toolbarRoot;
-            const row = toolbarRow;
-            const host = row?.parentElement;
-            if (!root?.isConnected || !host) return;
-            if (row.hasAttribute("popover")) {
-                const bounds = root.getBoundingClientRect();
-                row.style.left = `${bounds.left + 10}px`;
-                row.style.right = `${innerWidth - bounds.right + 10}px`;
-                row.style.bottom = `${innerHeight - bounds.top + 6}px`;
-            } else {
-                row.style.bottom = `${host.clientHeight - root.offsetTop + 6}px`;
-            }
-        });
+    function trackControls(root, host) {
+        controlsListeners = new AbortController();
+        const { signal } = controlsListeners;
+        const panel = host.parentElement ?? host;
+        const start = event => {
+            if (event.target === root || event.target === host || event.target === panel) positionControls();
+        };
+        panel.addEventListener("animationstart", start, { signal });
+        panel.addEventListener("transitionrun", start, { signal });
+        window.addEventListener("resize", positionControls, { signal });
+        // ResizeObserver runs before paint, so growing from Split to Full never
+        // leaves the previous toolbar position over the new first row for a frame.
+        for (const element of [root, host, panel]) {
+            controlsResize.observe(element);
+            controlsDock.observe(element, { attributeFilter: ["class", "style", "hidden"] });
+        }
     }
 
     function showControls(root = document.querySelector(previewBoard)) {
@@ -1426,7 +1469,8 @@
             row = document.createElement("div");
             row.id = controlsId;
             row.dataset.splitAvailable = String(!!canSplit);
-            row.style.cssText = "position:absolute;left:10px;right:10px;height:30px;z-index:6;" +
+            row.style.cssText = `position:absolute;left:10px;right:10px;height:${controlsHeight}px;z-index:6;` +
+                "visibility:hidden;animation:none!important;transition:none!important;transform:none!important;" +
                 "display:flex;align-items:center;gap:6px;pointer-events:none;";
             if (typeof row.showPopover === "function") {
                 row.setAttribute("popover", "manual");
@@ -1466,9 +1510,7 @@
             row.showPopover?.();
             toolbarRoot = root;
             toolbarRow = row;
-            controlsResize.observe(root);
-            host.addEventListener("transitionend", repositionAfterTransition);
-            queueControlsPosition();
+            trackControls(root, host);
             showPreview();
         }
         updatePreviewToggle();
@@ -2882,7 +2924,6 @@
     };
     observer.observe(document.documentElement, { childList: true, subtree: true });
     reduceMotion.addEventListener("change", clearKeyEffects, { signal: layoutListeners.signal });
-    window.addEventListener("resize", queueControlsPosition, { signal: layoutListeners.signal });
     window.addEventListener("blur", () => {
         if (externalPreviewApp(managerPatch?.manager)) refreshInputTarget();
         else resetInputTarget();

@@ -293,6 +293,68 @@ async function exercise(wc, mode, split) {
     console.log(title + " touch gestures passed");
 }
 
+// Steam animates every direct child of its clipped inline panel, including a
+// sibling popover. Exercise actual layout and hit boxes after each paint.
+async function exerciseToolbar(wc) {
+    const html = `<style>
+        #panel { position:fixed;inset:0;display:flex;flex-direction:column;justify-content:flex-end }
+        #panel.top { justify-content:flex-start }
+        #host { position:relative;overflow:clip }
+        #host.open > * { animation:slide 300ms }
+        @keyframes slide { from { transform:translateY(200px) } to { transform:none } }
+        [role=row] { display:flex }
+        [data-key-row] { height:48px }
+        </style><input><div contenteditable></div>
+        <div id="panel"><div id="host"><div id="board" class="DefaultTheme Layout_qwerty" role="grid"></div></div></div>`;
+    await wc.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+    const run = code => wc.executeJavaScript(code);
+    await run("(" + setup + ")('input','Sample')");
+    await run(layout + "('qwerty','test+preview',true,{split_available:true,split_keyboard:true})");
+
+    async function verify() {
+        const board = document.getElementById("board");
+        const host = board.parentElement;
+        const panel = host.parentElement;
+        const painted = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+        const check = async label => {
+            await painted();
+            const grid = board.getBoundingClientRect();
+            for (const id of ["typing-preview-toggle", "split-toggle", "typing-preview"]) {
+                const control = document.getElementById("masterkeyboard-" + id);
+                const rect = control.getBoundingClientRect();
+                const visible = getComputedStyle(control).visibility === "visible";
+                if (grid.top >= innerHeight) {
+                    if (visible) throw Error(label + " showed " + id + " before the keyboard entered");
+                } else if (!visible || !rect.height || rect.top < 0 || rect.bottom > innerHeight ||
+                    (rect.bottom > grid.top && rect.top < grid.bottom)) {
+                    throw Error(label + " misplaced " + id + " at " + rect.top + " for grid at " + grid.top);
+                }
+            }
+        };
+        await painted();
+        await check("initial");
+        host.classList.add("open");
+        const motion = board.getAnimations()[0];
+        if (!motion) throw Error("missing slide animation");
+        for (let i = 0; i < 60 && motion.playState === "running"; i++) await check("slide");
+        await check("settled");
+        document.getElementById("masterkeyboard-split-toggle").click();
+        await check("split to full");
+        if (board.hasAttribute("data-mk-split")) throw Error("split did not switch");
+        panel.style.transform = "translateY(-70px)";
+        await check("panel move");
+        panel.style.transform = "";
+        panel.classList.add("top");
+        await check("top dock");
+        panel.classList.remove("top");
+        await check("bottom dock");
+        window[Symbol.for("masterkeyboard.referenceLayout")].restore();
+        return !document.getElementById("masterkeyboard-keyboard-controls");
+    }
+    assert.equal(await run("(" + verify + ")()"), true, "toolbar removed on unload");
+    console.log("Preview and Split controls stayed clear of the keys");
+}
+
 app.whenReady().then(async () => {
     const win = new BrowserWindow({ width: 1120, height: 660, webPreferences: { sandbox: true, backgroundThrottling: false } });
     win.focus();
@@ -301,6 +363,7 @@ app.whenReady().then(async () => {
     for (const [mode, split] of [["input", false], ["editable", true], ["external", true], ["steam-web", false]]) {
         await exercise(wc, mode, split);
     }
+    await exerciseToolbar(wc);
     wc.debugger.detach();
     app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });
